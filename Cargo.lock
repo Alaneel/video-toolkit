@@ -3791,6 +3791,7 @@ dependencies = [
  "chrono",
  "clipper",
  "common",
+ "directories",
  "eframe",
  "egui",
  "file_conversion",

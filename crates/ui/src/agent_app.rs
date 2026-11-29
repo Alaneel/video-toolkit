@@ -2,10 +2,10 @@
 //!
 //! Long-running inspection, model calls and media work stay off the egui thread.
 //! The task on disk is authoritative; a dirty edit is never treated as approved.
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Child;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use video_agent::{
@@ -13,8 +13,7 @@ use video_agent::{
     VisionProvider, Workspace,
 };
 
-use crate::theme::{self, Icon, Tone, ACCENT, MUTED, TEXT, TEXT_2, WARNING};
-const ERROR: Color32 = theme::DANGER;
+use crate::theme::{self, Icon, Tone};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
@@ -72,7 +71,6 @@ pub struct VideoAgentApp {
     error: Option<String>,
     notice: String,
     textures: HashMap<PathBuf, std::result::Result<egui::TextureHandle, String>>,
-    fonts_installed: bool,
     source_index: usize,
     preview_seconds: f64,
     preview_path: Option<PathBuf>,
@@ -107,7 +105,6 @@ impl VideoAgentApp {
             notice: "Choose local footage. Nothing is uploaded until you explicitly consent."
                 .into(),
             textures: HashMap::new(),
-            fonts_installed: false,
             source_index: 0,
             preview_seconds: 0.0,
             preview_path: None,
@@ -375,14 +372,14 @@ impl VideoAgentApp {
             .default_open(true)
             .show(ui, |ui| {
                 ui.label("Render → inspect sparse preview images → suggest a bounded revision. This does not change, approve or export your saved plan.");
-                ui.label(RichText::new("Uploads: rendered-preview JPEGs, bounded source JPEG samples, your intent, current plan and objective checks. No audio or full video. Sparse vision can miss actions and timing; its verdict is not human acceptance.").small().color(WARNING));
+                ui.label(RichText::new("Uploads: rendered-preview JPEGs, bounded source JPEG samples, your intent, current plan and objective checks. No audio or full video. Sparse vision can miss actions and timing; its verdict is not human acceptance.").small().color(theme::warning()));
                 ui.label(RichText::new(format!(
                     "Run bound: {max_rounds} rounds. New runs default to 2; a loaded run keeps its original bound (1–3). Uses remaining task model/token/cost/time budgets and persistent preview attempts. Calls used: {} / {} · estimated cost used: ${:.4}.",
                     task.usage.model_calls, task.limits.max_model_calls,
                     task.usage.estimated_cost_usd
-                )).small().color(MUTED));
+                )).small().color(theme::muted()));
                 ui.add_enabled_ui(self.job.is_none(), |ui| {
-                    ui.checkbox(
+                    theme::checkbox(ui,
                         &mut self.smart_upload_consent,
                         "I separately allow these preview images and task details to be sent to the configured model",
                     );
@@ -415,16 +412,16 @@ impl VideoAgentApp {
                     }
                 });
                 if self.dirty {
-                    ui.colored_label(WARNING, "Save or discard your human edits before starting feedback or adopting a candidate. Loading status will preserve unsaved edits.");
+                    ui.colored_label(theme::warning(), "Save or discard your human edits before starting feedback or adopting a candidate. Loading status will preserve unsaved edits.");
                 }
                 if task.samples.is_empty() {
-                    ui.colored_label(WARNING, "Generate the local storyboard on Observed frames first. Feedback is disabled until source samples exist; no preview or model attempt is started here.");
+                    ui.colored_label(theme::warning(), "Generate the local storyboard on Observed frames first. Feedback is disabled until source samples exist; no preview or model attempt is started here.");
                 }
                 // Own the snapshot while buttons may start a job and mutably borrow the app.
                 let report = self.smart_report.take();
                 if let Some(report) = report.as_ref() {
                     ui.label(RichText::new(format!("Saved run {} · phase {} · {} / {} rounds", report.run_id, report.phase, report.rounds.len(), report.max_rounds)).strong());
-                    ui.label(RichText::new(format!("Base plan: {}", report.base_plan_digest)).small().color(MUTED));
+                    ui.label(RichText::new(format!("Base plan: {}", report.base_plan_digest)).small().color(theme::muted()));
                     if let Some(reason) = &report.stopped_reason {
                         ui.label(format!("Stop reason: {reason}"));
                     }
@@ -432,7 +429,7 @@ impl VideoAgentApp {
                         video_agent::workflow::plan_digest(&task, plan).is_ok_and(|digest| digest == report.base_plan_digest)
                     });
                     if !current_matches {
-                        ui.colored_label(WARNING, "This is historical feedback for a different saved plan. It is not fresh media verification or permission to adopt/export.");
+                        ui.colored_label(theme::warning(), "This is historical feedback for a different saved plan. It is not fresh media verification or permission to adopt/export.");
                     }
                     for round in &report.rounds {
                         egui::CollapsingHeader::new(format!("Round {} · objective checks {}", round.round, if round.preview.quality.objective_pass { "passed" } else { "need attention" }))
@@ -449,9 +446,9 @@ impl VideoAgentApp {
                                             && call.provider_response_id.is_some()
                                     }));
                                     if !real_review {
-                                        ui.colored_label(WARNING, "SIMULATED / NON-PRODUCTION REVIEW · This is not evidence of an actual model assessment.");
+                                        ui.colored_label(theme::warning(), "SIMULATED / NON-PRODUCTION REVIEW · This is not evidence of an actual model assessment.");
                                     }
-                                    ui.label(RichText::new("Model review of sparse images — not a human score").color(WARNING));
+                                    ui.label(RichText::new("Model review of sparse images — not a human score").color(theme::warning()));
                                     let verdict = match review.verdict {
                                         video_agent::review::ReviewVerdict::Accept => "The sampled images support this cut; human review still required",
                                         video_agent::review::ReviewVerdict::Revise => "The model suggests a bounded replacement cut",
@@ -461,13 +458,13 @@ impl VideoAgentApp {
                                     ui.label(&review.summary);
                                     for issue in &review.issues {
                                         ui.label(format!("{} · {}: {}", issue.clip_id, issue.kind, issue.detail));
-                                        ui.label(RichText::new(format!("Observed evidence: {}", issue.evidence_ids.join(", "))).small().color(MUTED));
+                                        ui.label(RichText::new(format!("Observed evidence: {}", issue.evidence_ids.join(", "))).small().color(theme::muted()));
                                     }
                                     if !review.revised_clips.is_empty() {
                                         ui.label("Suggested source intervals (not yet adopted):");
                                         for clip in &review.revised_clips {
                                             ui.label(format!("{} · {} → {} · {}", clip.source_id, timecode(clip.start_ms), timecode(clip.end_ms), clip.reason));
-                                            ui.label(RichText::new(format!("Uncertainty: {}", clip.uncertainty)).small().color(WARNING));
+                                            ui.label(RichText::new(format!("Uncertainty: {}", clip.uncertainty)).small().color(theme::warning()));
                                         }
                                     }
                                 } else {
@@ -477,9 +474,9 @@ impl VideoAgentApp {
                     }
                     if report.selected_plan.is_some() {
                         if current_matches {
-                            ui.colored_label(ACCENT, "A reviewed candidate is available. Adoption is optional and does not confirm it for export.");
+                            ui.colored_label(theme::accent(), "A reviewed candidate is available. Adoption is optional and does not confirm it for export.");
                         } else {
-                            ui.colored_label(MUTED, "Historical selection only. This run cannot be adopted against the current saved plan.");
+                            ui.colored_label(theme::muted(), "Historical selection only. This run cannot be adopted against the current saved plan.");
                         }
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -505,21 +502,12 @@ impl VideoAgentApp {
                             }
                         }
                     });
-                    ui.label(RichText::new("Saved status is historical. Playback re-checks the core-owned preview; no model-provided path is opened. Adoption creates a new revision and revokes old approval; review and confirm it separately.").small().color(MUTED));
+                    ui.label(RichText::new("Saved status is historical. Playback re-checks the core-owned preview; no model-provided path is opened. Adoption creates a new revision and revokes old approval; review and confirm it separately.").small().color(theme::muted()));
                 } else {
-                    ui.label(RichText::new("No feedback status loaded. Loading is local and does not send images or run a model.").small().color(MUTED));
+                    ui.label(RichText::new("No feedback status loaded. Loading is local and does not send images or run a model.").small().color(theme::muted()));
                 }
                 self.smart_report = report;
             });
-    }
-
-    fn install_fonts(&mut self, ctx: &egui::Context) {
-        if self.fonts_installed {
-            return;
-        }
-        self.fonts_installed = true;
-        // Same design system as the Toolkit window (fonts include a CJK fallback).
-        theme::configure(ctx);
     }
 
     fn header(&mut self, ctx: &egui::Context) {
@@ -527,8 +515,8 @@ impl VideoAgentApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::none()
-                    .fill(theme::SURFACE)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                    .fill(theme::surface())
+                    .stroke(egui::Stroke::new(1.0_f32, theme::line()))
                     .inner_margin(egui::Margin {
                         left: 20.0,
                         right: 20.0,
@@ -539,18 +527,20 @@ impl VideoAgentApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    theme::icon_tile(ui, Icon::Sparkle, ACCENT, 32.0);
+                    theme::icon_tile(ui, Icon::Sparkle, theme::accent(), 32.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new("Video Agent").font(theme::semibold(15.0)).color(TEXT));
+                        ui.label(RichText::new("Video Agent").font(theme::semibold(15.0)).color(theme::text()));
                         ui.label(
                             RichText::new("Observe → choose → review → deliver")
                                 .size(11.5)
-                                .color(MUTED),
+                                .color(theme::muted()),
                         );
                     });
                     ui.add_space(24.0);
-                    self.stepper(ui);
+                    // Narrow windows: short step names, model name only in the tooltip.
+                    let compact = ui.ctx().screen_rect().width() < 1180.0;
+                    self.stepper(ui, compact);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let configured = self.provider_ready;
                         theme::badge(
@@ -566,28 +556,40 @@ impl VideoAgentApp {
                             "Requested model: {} · OpenAI Responses · sparse source/preview JPEGs, not video/audio",
                             self.provider_model
                         ));
-                        ui.label(
-                            RichText::new(&self.provider_model)
-                                .monospace()
-                                .size(11.5)
-                                .color(MUTED),
-                        );
+                        if !compact {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(&self.provider_model)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(theme::muted()),
+                            );
+                        }
                     });
                 });
                 if matches!(self.provider_model.as_str(), video_agent::vision::LEGACY_MODEL | "gpt-4.1-mini") {
-                    ui.label(RichText::new("Legacy snapshot is deprecated; scheduled shutdown 2027-01-14. Configure and validate a replacement before then.").small().color(WARNING));
+                    ui.label(RichText::new("Legacy snapshot is deprecated; scheduled shutdown 2027-01-14. Configure and validate a replacement before then.").small().color(theme::warning()));
                 }
             });
     }
 
     /// Numbered workflow steps; later steps unlock once a task exists.
-    fn stepper(&mut self, ui: &mut egui::Ui) {
-        let steps = [
-            (Page::Sources, "Sources & intent"),
-            (Page::Observe, "Observed frames"),
-            (Page::Edit, "Human review"),
-            (Page::Result, "Verified output"),
-        ];
+    fn stepper(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let steps = if compact {
+            [
+                (Page::Sources, "Sources"),
+                (Page::Observe, "Frames"),
+                (Page::Edit, "Review"),
+                (Page::Result, "Output"),
+            ]
+        } else {
+            [
+                (Page::Sources, "Sources & intent"),
+                (Page::Observe, "Observed frames"),
+                (Page::Edit, "Human review"),
+                (Page::Result, "Verified output"),
+            ]
+        };
         let current = steps
             .iter()
             .position(|(page, _)| *page == self.page)
@@ -605,9 +607,9 @@ impl VideoAgentApp {
                     egui::Stroke::new(
                         1.0_f32,
                         if index <= current {
-                            theme::ACCENT_LINE
+                            theme::accent_line()
                         } else {
-                            theme::LINE
+                            theme::line()
                         },
                     ),
                 );
@@ -616,7 +618,7 @@ impl VideoAgentApp {
             let selected = index == current;
             let font = theme::semibold(13.0);
             let width = ui.fonts(|f| {
-                f.layout_no_wrap((*label).into(), font.clone(), TEXT)
+                f.layout_no_wrap((*label).into(), font.clone(), theme::text())
                     .size()
                     .x
             }) + 40.0;
@@ -628,19 +630,23 @@ impl VideoAgentApp {
             let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), sense);
             let painter = ui.painter();
             if selected {
-                painter.rect_filled(rect, 16.0, theme::ACCENT_SOFT);
+                painter.rect_filled(rect, 16.0, theme::accent_soft());
             } else if response.hovered() && available {
-                painter.rect_filled(rect, 16.0, theme::HOVER);
+                painter.rect_filled(rect, 16.0, theme::hover());
             }
             let center = egui::pos2(rect.left() + 16.0, rect.center().y);
             let (fill, stroke, number) = if selected {
-                (ACCENT, ACCENT, egui::Color32::WHITE)
+                (
+                    theme::accent_solid(),
+                    theme::accent_solid(),
+                    egui::Color32::WHITE,
+                )
             } else if index < current {
-                (theme::ACCENT_SOFT, theme::ACCENT_LINE, ACCENT)
+                (theme::accent_soft(), theme::accent_line(), theme::accent())
             } else if available {
-                (theme::SURFACE, theme::LINE_STRONG, TEXT_2)
+                (theme::surface(), theme::line_strong(), theme::text_2())
             } else {
-                (theme::SURFACE, theme::LINE, theme::FAINT)
+                (theme::surface(), theme::line(), theme::faint())
             };
             painter.circle(center, 10.0, fill, egui::Stroke::new(1.0_f32, stroke));
             painter.text(
@@ -656,11 +662,11 @@ impl VideoAgentApp {
                 *label,
                 font,
                 if selected {
-                    ACCENT
+                    theme::accent()
                 } else if available {
-                    TEXT_2
+                    theme::text_2()
                 } else {
-                    theme::FAINT
+                    theme::faint()
                 },
             );
             let response = if available {
@@ -681,8 +687,8 @@ impl VideoAgentApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::none()
-                    .fill(theme::BG)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                    .fill(theme::bg())
+                    .stroke(egui::Stroke::new(1.0_f32, theme::line()))
                     .inner_margin(egui::Margin::symmetric(16.0, 0.0)),
             )
             .show(ctx, |ui| {
@@ -693,8 +699,8 @@ impl VideoAgentApp {
                 if let Some(task) = self.task.as_ref() {
                     let blocked = task.status == TaskStatus::Stale || !has_execution_budget(&task.usage, &task.limits);
                     theme::badge(ui, task_status_label(task), if blocked { Tone::Danger } else { Tone::Accent });
-                    ui.label(RichText::new(&task.intent).font(theme::semibold(14.0)).color(TEXT));
-                    ui.label(RichText::new(format!("Target {:.1}s · {} source(s)", task.target_duration_ms as f64 / 1000.0, task.assets.len())).size(12.5).color(MUTED));
+                    ui.label(RichText::new(&task.intent).font(theme::semibold(14.0)).color(theme::text()));
+                    ui.label(RichText::new(format!("Target {:.1}s · {} source(s)", task.target_duration_ms as f64 / 1000.0, task.assets.len())).size(12.5).color(theme::muted()));
                     ui.add_space(12.0);
                     theme::overline(ui, "Budget · used / limit");
                     meter(ui, "Frame credits", task.usage.frames_created as f64, task.limits.max_frames as f64, format!("{} / {}", task.usage.frames_created, task.limits.max_frames))
@@ -704,16 +710,16 @@ impl VideoAgentApp {
                     meter(ui, "Tokens", tokens as f64, task.limits.max_total_tokens as f64, format!("{} / {}", tokens, task.limits.max_total_tokens));
                     meter(ui, "Time accounted", task.usage.elapsed_ms as f64 / 1000.0, task.limits.max_execution_secs as f64, format!("{:.1}s / {}s", task.usage.elapsed_ms as f64 / 1000.0, task.limits.max_execution_secs));
                     meter(ui, "Est. cost", task.usage.estimated_cost_usd, task.limits.max_estimated_cost_usd, format!("${:.4} / ${:.2}", task.usage.estimated_cost_usd, task.limits.max_estimated_cost_usd));
-                    egui::CollapsingHeader::new(RichText::new("How usage is counted").size(12.5).color(TEXT_2))
+                    egui::CollapsingHeader::new(RichText::new("How usage is counted").size(12.5).color(theme::text_2()))
                         .id_source("agent_usage_details")
                         .show(ui, |ui| {
-                        ui.label(RichText::new(execution_usage_summary(&task.usage)).small().color(MUTED));
-                        ui.label(RichText::new(frame_worker_usage_summary(&task.usage, task.limits.max_concurrency)).small().color(MUTED));
-                        ui.label(RichText::new("Attempts include locally stopped requests. Tokens/cost retain unknown reservations after interruption; not-sent records refund them. Accounted tokens are not necessarily provider-reported usage.").small().color(MUTED));
+                        ui.label(RichText::new(execution_usage_summary(&task.usage)).small().color(theme::muted()));
+                        ui.label(RichText::new(frame_worker_usage_summary(&task.usage, task.limits.max_concurrency)).small().color(theme::muted()));
+                        ui.label(RichText::new("Attempts include locally stopped requests. Tokens/cost retain unknown reservations after interruption; not-sent records refund them. Accounted tokens are not necessarily provider-reported usage.").small().color(theme::muted()));
                         let reported_input: u64 = task.model_calls.iter().filter(|call| call.provider_response_id.is_some()).map(|call| call.input_tokens).sum();
                         let reported_output: u64 = task.model_calls.iter().filter(|call| call.provider_response_id.is_some()).map(|call| call.output_tokens).sum();
                         ui.label(format!("Provider-reported: {reported_input} input / {reported_output} output tokens"));
-                        ui.label(RichText::new("Cost uses configured price estimates, not an invoice or hard billing cap. Set provider account spend limits too.").small().color(MUTED));
+                        ui.label(RichText::new("Cost uses configured price estimates, not an invoice or hard billing cap. Set provider account spend limits too.").small().color(theme::muted()));
                         });
                     ui.add_space(10.0);
                     theme::overline(ui, "Sources");
@@ -722,23 +728,23 @@ impl VideoAgentApp {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal(|ui| {
-                                theme::icon_tile(ui, Icon::Video, theme::HUE_VIDEO, 26.0);
-                                ui.add(egui::Label::new(RichText::new(file_name(&asset.path)).font(theme::semibold(13.0)).color(TEXT)).truncate(true));
+                                theme::icon_tile(ui, Icon::Video, theme::hue_video(), 26.0);
+                                ui.add(egui::Label::new(RichText::new(file_name(&asset.path)).font(theme::semibold(13.0)).color(theme::text())).truncate(true));
                             });
-                            ui.label(RichText::new(format!("{} · {}×{} · {}", timecode(asset.duration_ms), asset.width, asset.height, if asset.has_audio { "audio" } else { "no audio" })).size(12.0).color(TEXT_2));
-                            ui.label(RichText::new(format!("SHA-256 {}…", asset.sha256.chars().take(12).collect::<String>())).monospace().size(11.0).color(MUTED));
+                            ui.label(RichText::new(format!("{} · {}×{} · {}", timecode(asset.duration_ms), asset.width, asset.height, if asset.has_audio { "audio" } else { "no audio" })).size(12.0).color(theme::text_2()));
+                            ui.label(RichText::new(format!("SHA-256 {}…", asset.sha256.chars().take(12).collect::<String>())).monospace().size(11.0).color(theme::muted()));
                         });
                     }
                 } else {
                     theme::card().inner_margin(14.0).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new("No task opened").font(theme::semibold(13.5)).color(TEXT));
-                        ui.label(RichText::new("Source videos stay read-only. Task data and finished media are saved separately.").size(12.5).color(MUTED));
+                        ui.label(RichText::new("No task opened").font(theme::semibold(13.5)).color(theme::text()));
+                        ui.label(RichText::new("Source videos stay read-only. Task data and finished media are saved separately.").size(12.5).color(theme::muted()));
                     });
                 }
                 ui.add_space(14.0);
                 theme::overline(ui, "Recovery");
-                ui.label(RichText::new("Open an existing task folder").size(12.5).color(TEXT_2));
+                ui.label(RichText::new("Open an existing task folder").size(12.5).color(theme::text_2()));
                 theme::wide_input(ui, &mut self.resume_path, "/path/to/task-folder");
                 ui.add_enabled_ui(self.job.is_none(), |ui| {
                     ui.horizontal(|ui| {
@@ -764,10 +770,10 @@ impl VideoAgentApp {
                     }
                 });
                 ui.add_space(8.0);
-                ui.label(RichText::new("Resume reuses completed sampling and export shards, not an arbitrary encoder position.").small().color(MUTED));
+                ui.label(RichText::new("Resume reuses completed sampling and export shards, not an arbitrary encoder position.").small().color(theme::muted()));
                 ui.add_space(14.0);
                 theme::overline(ui, "Platform");
-                ui.label(RichText::new("macOS Apple Silicon is the first validation target. ffmpeg, ffprobe and ffplay must be available in PATH.").small().color(MUTED));
+                ui.label(RichText::new("macOS Apple Silicon is the first validation target. ffmpeg, ffprobe and ffplay must be available in PATH.").small().color(theme::muted()));
             });
         });
     }
@@ -794,11 +800,11 @@ impl VideoAgentApp {
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                theme::icon_tile(ui, Icon::Video, theme::HUE_VIDEO, 26.0);
+                                theme::icon_tile(ui, Icon::Video, theme::hue_video(), 26.0);
                                 ui.label(
                                     RichText::new(file_name(path))
                                         .font(theme::semibold(13.0))
-                                        .color(TEXT),
+                                        .color(theme::text()),
                                 )
                                 .on_hover_text(path.display().to_string());
                                 ui.with_layout(
@@ -837,7 +843,7 @@ impl VideoAgentApp {
                             .margin(egui::vec2(10.0, 7.0))
                             .hint_text(
                                 RichText::new("Or paste an absolute video path")
-                                    .color(theme::FAINT),
+                                    .color(theme::faint()),
                             )
                             .desired_width(width),
                     );
@@ -864,7 +870,7 @@ impl VideoAgentApp {
             "What should the cut contain, and roughly how long?",
             |ui| {
                 ui.add(egui::TextEdit::multiline(&mut self.intent).desired_rows(3).desired_width(f32::INFINITY).margin(egui::vec2(10.0, 8.0))
-                .hint_text(RichText::new("Example: Find ocean views and city night scenes. Suggest a roughly 30-second rough cut; let me review the shots before export.").color(theme::FAINT)));
+                .hint_text(RichText::new("Example: Find ocean views and city night scenes. Suggest a roughly 30-second rough cut; let me review the shots before export.").color(theme::faint())));
                 theme::field(ui, "Target length", |ui| {
                     ui.add(
                         egui::DragValue::new(&mut self.target_seconds)
@@ -880,7 +886,7 @@ impl VideoAgentApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.parent)
                         .margin(egui::vec2(10.0, 7.0))
-                        .hint_text(RichText::new("Choose a private workspace parent folder").color(theme::FAINT))
+                        .hint_text(RichText::new("Choose a private workspace parent folder").color(theme::faint()))
                         .desired_width(width),
                 );
                 if ui.add(theme::secondary_button("Choose folder…")).clicked() {
@@ -893,8 +899,8 @@ impl VideoAgentApp {
                 }
             });
         });
-        egui::CollapsingHeader::new(RichText::new("Observation and execution budgets").font(theme::semibold(13.5)).color(TEXT_2)).show(ui, |ui| {
-            ui.label(RichText::new("Saved when creating a new task. These controls do not change an already opened task's limits.").small().color(MUTED));
+        egui::CollapsingHeader::new(RichText::new("Observation and execution budgets").font(theme::semibold(13.5)).color(theme::text_2())).show(ui, |ui| {
+            ui.label(RichText::new("Saved when creating a new task. These controls do not change an already opened task's limits.").small().color(theme::muted()));
             egui::Grid::new("agent_budget_grid").num_columns(2).spacing([18.0, 8.0]).show(ui, |ui| {
                 budget_row(ui, "Initial frames (total)", &mut self.limits.initial_frames, 1..=60);
                 budget_row(ui, "Maximum frames (total)", &mut self.limits.max_frames, 1..=120);
@@ -909,12 +915,12 @@ impl VideoAgentApp {
                 ui.label("Simultaneous frame extractions");
                 ui.add(egui::DragValue::new(&mut self.limits.max_concurrency).clamp_range(1..=4)); ui.end_row();
             });
-            ui.label(RichText::new("The worker limit controls local storyboard and follow-up frame extraction. Model requests, confirmation and export stay sequential. Sparse samples do not establish full video, event or audio understanding.").small().color(MUTED));
+            ui.label(RichText::new("The worker limit controls local storyboard and follow-up frame extraction. Model requests, confirmation and export stay sequential. Sparse samples do not establish full video, event or audio understanding.").small().color(theme::muted()));
         });
         ui.add_space(12.0);
         let limits_error = video_agent::store::validate_limits(&self.limits).err();
         if let Some(error) = &limits_error {
-            ui.label(RichText::new(format!("Adjust the budgets before creating a task: {error}. Each timeout must fit the execution budget; initial frames must fit the frame cap.")).color(ERROR));
+            ui.label(RichText::new(format!("Adjust the budgets before creating a task: {error}. Each timeout must fit the execution budget; initial frames must fit the frame cap.")).color(theme::danger()));
         }
         let valid = !self.inputs.is_empty()
             && self.inputs.len() <= 3
@@ -952,7 +958,10 @@ impl VideoAgentApp {
             );
         }
         if self.inputs.len() > 3 {
-            ui.colored_label(ERROR, "This release accepts at most 3 source videos.");
+            ui.colored_label(
+                theme::danger(),
+                "This release accepts at most 3 source videos.",
+            );
         }
     }
 
@@ -985,12 +994,16 @@ impl VideoAgentApp {
         });
         ui.add_space(8.0);
         card(ui, |ui| {
-            ui.label(RichText::new("Cloud boundary").strong().color(ACCENT));
+            ui.label(
+                RichText::new("Cloud boundary")
+                    .strong()
+                    .color(theme::accent()),
+            );
             ui.label("OpenAI receives your request, opaque source IDs, source durations, sample timestamps and the sampled JPEG images. It may request additional samples within this task's frame and call caps. Original video files, source audio and local paths are not uploaded.");
             let changed = ui
                 .add_enabled(
                     self.can_run_task(),
-                    egui::Checkbox::new(
+                    theme::Checkbox::new(
                         &mut self.consent,
                         "I am allowed to share these sampled images and this request with OpenAI.",
                     ),
@@ -1004,10 +1017,11 @@ impl VideoAgentApp {
             }
             if let Some(error) = self.provider_error.as_ref() {
                 ui.label(
-                    RichText::new(format!("Vision configuration error: {error}")).color(ERROR),
+                    RichText::new(format!("Vision configuration error: {error}"))
+                        .color(theme::danger()),
                 );
             } else if !self.provider_ready {
-                ui.label(RichText::new("New vision requests are unavailable: no local API credential is configured. Use OPENAI_API_KEY, VIDEO_AGENT_API_KEY or a private VIDEO_AGENT_CONFIG file outside Git. Never paste a key into this app, task files or the repository.").color(WARNING));
+                ui.label(RichText::new("New vision requests are unavailable: no local API credential is configured. Use OPENAI_API_KEY, VIDEO_AGENT_API_KEY or a private VIDEO_AGENT_CONFIG file outside Git. Never paste a key into this app, task files or the repository.").color(theme::warning()));
             }
             if ui
                 .add_enabled(
@@ -1054,23 +1068,31 @@ impl VideoAgentApp {
                 );
             }
             if saved_decision {
-                ui.label(RichText::new("A previously received decision can resume without another model call. Further requests still require credentials and stay within the remaining budgets.").small().color(MUTED));
+                ui.label(RichText::new("A previously received decision can resume without another model call. Further requests still require credentials and stay within the remaining budgets.").small().color(theme::muted()));
             }
-            ui.label(RichText::new("Model decisions are proposals, not exports. No model can execute shell commands or approve an edit plan.").small().color(MUTED));
+            ui.label(RichText::new("Model decisions are proposals, not exports. No model can execute shell commands or approve an edit plan.").small().color(theme::muted()));
         });
         ui.add_space(10.0);
         if task.samples.is_empty() {
-            ui.label(RichText::new("No frames have been observed yet. Generate the storyboard before requesting visual selection.").color(MUTED));
+            ui.label(RichText::new("No frames have been observed yet. Generate the storyboard before requesting visual selection.").color(theme::muted()));
         } else {
-            let columns = ((ui.available_width() / 235.0).floor() as usize).clamp(1, 4);
+            // Fill the row: as many ~200 px tiles as fit, stretched evenly.
+            let gap = 12.0;
+            let available = ui.available_width();
+            let columns = (((available + gap) / (200.0 + gap)).floor() as usize).clamp(1, 5);
+            let tile = ((available - gap * (columns - 1) as f32) / columns as f32).floor();
             egui::Grid::new("agent_storyboard")
                 .num_columns(columns)
-                .spacing([12.0, 16.0])
+                .spacing([gap, 16.0])
                 .show(ui, |ui| {
                     for (index, sample) in task.samples.iter().enumerate() {
                         ui.vertical(|ui| {
-                            ui.set_width(216.0);
-                            self.image(ui, &sample.image_path, egui::vec2(216.0, 128.0));
+                            ui.set_width(tile);
+                            self.image(
+                                ui,
+                                &sample.image_path,
+                                egui::vec2(tile, (tile * 9.0 / 16.0).round()),
+                            );
                             let source = task.assets.iter().find(|a| a.id == sample.source_id);
                             ui.label(
                                 RichText::new(format!(
@@ -1086,7 +1108,7 @@ impl VideoAgentApp {
                             ui.label(
                                 RichText::new(format!("Evidence {}", sample.id))
                                     .small()
-                                    .color(MUTED),
+                                    .color(theme::muted()),
                             );
                         });
                         if (index + 1) % columns == 0 {
@@ -1142,7 +1164,7 @@ impl VideoAgentApp {
             total as f64 / 1000.0,
             task.target_duration_ms as f64 / 1000.0
         ));
-        ui.label(RichText::new(format!("Per-clip cap: {:.1}s · total output cap: {:.1}s · boundaries are revalidated before export", task.limits.max_clip_ms as f64 / 1000.0, task.limits.max_output_ms as f64 / 1000.0)).small().color(MUTED));
+        ui.label(RichText::new(format!("Per-clip cap: {:.1}s · total output cap: {:.1}s · boundaries are revalidated before export", task.limits.max_clip_ms as f64 / 1000.0, task.limits.max_output_ms as f64 / 1000.0)).small().color(theme::muted()));
         ui.add_space(8.0);
         let mut changed = false;
         let mut delete = None;
@@ -1166,7 +1188,7 @@ impl VideoAgentApp {
                             .size(16.0),
                         );
                         if clip.human_modified {
-                            ui.label(RichText::new("HUMAN EDIT").small().color(WARNING));
+                            ui.label(RichText::new("HUMAN EDIT").small().color(theme::warning()));
                         }
                         if ui
                             .add_enabled(self.can_run_task(), egui::Button::new("Play interval"))
@@ -1188,13 +1210,13 @@ impl VideoAgentApp {
                                 RichText::new("Selection reason")
                                     .small()
                                     .strong()
-                                    .color(MUTED),
+                                    .color(theme::muted()),
                             );
                             ui.label(&clip.reason);
                             ui.label(
                                 RichText::new(format!("Uncertainty: {}", clip.uncertainty))
                                     .small()
-                                    .color(WARNING),
+                                    .color(theme::warning()),
                             );
                             let evidence = clip
                                 .evidence_ids
@@ -1211,7 +1233,7 @@ impl VideoAgentApp {
                             ui.label(
                                 RichText::new(format!("Observed evidence: {evidence}"))
                                     .small()
-                                    .color(MUTED),
+                                    .color(theme::muted()),
                             );
                         });
                     });
@@ -1249,7 +1271,7 @@ impl VideoAgentApp {
                                 }
                             }
                             if clip.end_ms <= clip.start_ms {
-                                ui.colored_label(ERROR, "Out must follow in");
+                                ui.colored_label(theme::danger(), "Out must follow in");
                             }
                             ui.label(format!(
                                 "{} → {}",
@@ -1299,19 +1321,19 @@ impl VideoAgentApp {
         ui.add_enabled_ui(self.can_run_task(), |ui| {
             ui.horizontal(|ui| {
                 ui.label("Output audio");
-                changed |= ui
-                    .radio_value(
-                        &mut plan.audio_policy,
-                        AudioPolicy::PreserveWithSilence,
-                        "Keep source audio / silence for silent sources",
-                    )
-                    .changed();
-                changed |= ui
-                    .radio_value(&mut plan.audio_policy, AudioPolicy::Mute, "Mute")
-                    .changed();
+                changed |= theme::radio_value(
+                    ui,
+                    &mut plan.audio_policy,
+                    AudioPolicy::PreserveWithSilence,
+                    "Keep source audio / silence for silent sources",
+                )
+                .changed();
+                changed |=
+                    theme::radio_value(ui, &mut plan.audio_policy, AudioPolicy::Mute, "Mute")
+                        .changed();
             });
         });
-        ui.label(RichText::new("Audio is not analyzed by the vision model. Export normalizes to AAC stereo when keeping audio and inserts silence where a source has none. Playback previews use each source's original audio.").small().color(MUTED));
+        ui.label(RichText::new("Audio is not analyzed by the vision model. Export normalizes to AAC stereo when keeping audio and inserts silence where a source has none. Playback previews use each source's original audio.").small().color(theme::muted()));
         self.source_preview(ui, &task, &mut plan, &mut changed);
         if changed {
             self.dirty = true;
@@ -1324,7 +1346,7 @@ impl VideoAgentApp {
                     RichText::new(
                         "UNSAVED EDITS · Previous confirmation is not valid for this draft.",
                     )
-                    .color(WARNING),
+                    .color(theme::warning()),
                 );
             } else if let Some(approval) = task
                 .approval
@@ -1337,7 +1359,7 @@ impl VideoAgentApp {
                         approval.revision,
                         approval.plan_digest.chars().take(16).collect::<String>()
                     ))
-                    .color(ACCENT),
+                    .color(theme::accent()),
                 );
             } else {
                 banner(
@@ -1413,7 +1435,7 @@ impl VideoAgentApp {
                     |workspace, cancel| workspace.export(&cancel),
                 );
             }
-            ui.label(RichText::new("Export writes a separate MP4, checks duration/streams and decodes it before reporting success. Original media is read-only; existing output is not silently overwritten.").small().color(MUTED));
+            ui.label(RichText::new("Export writes a separate MP4, checks duration/streams and decodes it before reporting success. Original media is read-only; existing output is not silently overwritten.").small().color(theme::muted()));
         });
         self.audit_trail(ui, &task);
     }
@@ -1465,9 +1487,9 @@ impl VideoAgentApp {
             });
             if let Some(path) = self.preview_path.clone() {
                 self.image(ui, &path, egui::vec2(420.0, 236.0));
-                ui.label(RichText::new(&self.preview_caption).small().color(MUTED));
+                ui.label(RichText::new(&self.preview_caption).small().color(theme::muted()));
             }
-            ui.label(RichText::new("Human preview frames stay local and are not automatically added to model evidence. A human clip may extend beyond the model's observed points; it is explicitly marked as a human edit.").small().color(MUTED));
+            ui.label(RichText::new("Human preview frames stay local and are not automatically added to model evidence. A human clip may extend beyond the model's observed points; it is explicitly marked as a human edit.").small().color(theme::muted()));
         });
     }
 
@@ -1490,7 +1512,7 @@ impl VideoAgentApp {
                     RichText::new("VERIFIED MP4")
                         .strong()
                         .size(20.0)
-                        .color(ACCENT),
+                        .color(theme::accent()),
                 );
                 ui.label(export.path.display().to_string());
                 ui.label(format!(
@@ -1505,12 +1527,12 @@ impl VideoAgentApp {
                 ui.label(
                     RichText::new(format!("SHA-256: {}", export.sha256))
                         .small()
-                        .color(MUTED),
+                        .color(theme::muted()),
                 );
                 ui.label(
                     RichText::new(format!("Plan digest: {}", export.plan_digest))
                         .small()
-                        .color(MUTED),
+                        .color(theme::muted()),
                 );
                 ui.label(
                     RichText::new(format!(
@@ -1518,28 +1540,35 @@ impl VideoAgentApp {
                         export.completed_at.as_deref().unwrap_or("not finalized")
                     ))
                     .small()
-                    .color(MUTED),
+                    .color(theme::muted()),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("Play finished video").clicked() {
-                        if let Err(error) = open_native(&export.path) {
-                            self.error = Some(error);
+                    if ui
+                        .add(theme::primary_button("Play finished video"))
+                        .clicked()
+                    {
+                        if let Err(error) = crate::os::open(&export.path) {
+                            self.error = Some(format!("Could not open the video: {error}"));
                         }
                     }
-                    if ui.button("Open output folder").clicked() {
-                        if let Some(parent) = export.path.parent() {
-                            if let Err(error) = open_native(parent) {
-                                self.error = Some(error);
-                            }
+                    if ui
+                        .add(theme::secondary_button(crate::os::reveal_label()))
+                        .clicked()
+                    {
+                        if let Err(error) = crate::os::reveal(&export.path) {
+                            self.error = Some(format!("Could not open the folder: {error}"));
                         }
                     }
-                    if ui.button("Review edit plan").clicked() {
+                    if ui
+                        .add(theme::secondary_button("Review edit plan"))
+                        .clicked()
+                    {
                         self.page = Page::Edit;
                     }
                     if ui
                         .add_enabled(
                             self.can_run_task(),
-                            egui::Button::new("Re-check saved output"),
+                            theme::secondary_button("Re-check saved output"),
                         )
                         .clicked()
                     {
@@ -1557,7 +1586,7 @@ impl VideoAgentApp {
                 } else {
                     "No current real-model provenance is verified for this plan. Export checks establish the media workflow, not semantic quality."
                 };
-                ui.label(RichText::new(notice).color(WARNING));
+                ui.label(RichText::new(notice).color(theme::warning()));
             }
             ui.add_space(12.0);
             ui.label("A decodable file is not proof of correct selection. Evaluate relevance, omissions and reasons on the fixed task set separately.");
@@ -1572,7 +1601,10 @@ impl VideoAgentApp {
         }
         if let Some(error) = task.last_error.as_ref() {
             card(ui, |ui| {
-                ui.label(RichText::new(format!("Last persisted failure: {error}")).color(ERROR));
+                ui.label(
+                    RichText::new(format!("Last persisted failure: {error}"))
+                        .color(theme::danger()),
+                );
             });
         }
         self.audit_trail(ui, &task);
@@ -1587,15 +1619,15 @@ impl VideoAgentApp {
                     ui.label(RichText::new(format!("{} · {} · {}", call.call_id, call.backend, call.status)).strong());
                     ui.label(format!("Requested model: {} · Provider-reported model: {}", call.requested_model, if call.provider_response_id.is_some() { call.model.as_str() } else { "not received" }));
                     ui.label(format!("Prompt {} · observed {} samples · {:.2}s · {} input / {} output tokens · est. ${:.4}", call.prompt_version, call.sample_ids.len(), call.elapsed_ms as f64 / 1000.0, call.input_tokens, call.output_tokens, call.estimated_cost_usd));
-                    ui.label(RichText::new(format!("Observed sample IDs: {}", call.sample_ids.join(", "))).small().color(MUTED));
-                    if let Some(error) = call.error.as_ref() { ui.colored_label(ERROR, error); }
+                    ui.label(RichText::new(format!("Observed sample IDs: {}", call.sample_ids.join(", "))).small().color(theme::muted()));
+                    if let Some(error) = call.error.as_ref() { ui.colored_label(theme::danger(), error); }
                     if let Some(decision) = call.decision.as_ref() {
                         ui.label(format!("Decision: {decision:?}"));
                     }
                 });
             }
             for event in task.history.iter().rev().take(40) {
-                ui.label(RichText::new(format!("{} · {} · {}", event.at, event.kind, event.detail)).small().color(MUTED));
+                ui.label(RichText::new(format!("{} · {} · {}", event.at, event.kind, event.detail)).small().color(theme::muted()));
             }
         });
     }
@@ -1624,7 +1656,7 @@ impl VideoAgentApp {
                 ui.add(egui::Image::new((texture.id(), original * ratio)).rounding(6.0));
             }
             Some(Err(error)) => {
-                ui.colored_label(ERROR, error);
+                ui.colored_label(theme::danger(), error);
             }
             None => {}
         }
@@ -1632,8 +1664,8 @@ impl VideoAgentApp {
 }
 
 impl eframe::App for VideoAgentApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.install_fonts(ctx);
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        theme::sync(ctx, frame.info().system_theme);
         self.poll_job(ctx);
         if let Some(capture) = &mut self.capture {
             let ready = self.job.is_none();
@@ -1656,42 +1688,42 @@ impl eframe::App for VideoAgentApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::none()
-                    .fill(theme::SURFACE)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                    .fill(theme::surface())
+                    .stroke(egui::Stroke::new(1.0_f32, theme::line()))
                     .inner_margin(egui::Margin::symmetric(20.0, 6.0)),
             )
             .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if let Some(job) = self.job.as_ref() {
-                    ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
+                    ui.add(egui::Spinner::new().size(12.0).color(theme::accent()));
                     ui.label(format!("{} · {:.1}s", if job.cancel.is_cancelled() { "Cancellation requested; retaining completed stages" } else { &job.label }, job.started.elapsed().as_secs_f64()));
                     if ui.add_enabled(!job.cancel.is_cancelled(), theme::small_button("Cancel operation")).clicked() {
                         job.cancel.cancel();
                         self.notice = "Cancellation requested. Waiting for the current bounded operation to stop; completed stages stay on disk.".into();
                     }
                 } else {
-                    theme::status_dot(ui, theme::SUCCESS, "");
-                    ui.add(egui::Label::new(RichText::new(&self.notice).size(12.0).color(MUTED)).truncate(true));
+                    theme::status_dot(ui, theme::success(), "");
+                    ui.add(egui::Label::new(RichText::new(&self.notice).size(12.0).color(theme::muted())).truncate(true));
                 }
                 if self.player.is_some() && ui.add(theme::small_button("Stop preview")).clicked() { self.stop_player(); }
                 if let Some(path) = self.task_dir.as_ref() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(theme::display_path(path)).monospace().size(11.0).color(theme::FAINT)).truncate(true))
+                        ui.add(egui::Label::new(RichText::new(theme::display_path(path)).monospace().size(11.0).color(theme::faint())).truncate(true))
                             .on_hover_text(format!("Task data: {}", path.display()));
                     });
                 }
             });
         });
         self.sidebar(ctx);
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::SURFACE)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::surface())).show(ctx, |ui| {
             egui::ScrollArea::vertical().id_source(("video_agent_content", self.page, self.task.as_ref().map(|task| &task.id))).auto_shrink([false, false]).show(ui, |ui| {
               egui::Frame::none().inner_margin(egui::Margin { left: 36.0, right: 36.0, top: 28.0, bottom: 28.0 }).show(ui, |ui| {
                theme::constrained(ui, 1080.0, |ui| {
                 if let Some(error) = self.error.clone() {
-                    egui::Frame::none().fill(theme::DANGER_SOFT).stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(252, 202, 202))).rounding(theme::RADIUS).inner_margin(12.0).show(ui, |ui| {
+                    egui::Frame::none().fill(theme::danger_soft()).stroke(egui::Stroke::new(1.0_f32, theme::danger_line())).rounding(theme::RADIUS).inner_margin(12.0).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(error).color(ERROR));
+                            ui.label(RichText::new(error).color(theme::danger()));
                             if ui.add(theme::small_button("Dismiss")).clicked() { self.error = None; }
                         });
                     });
@@ -1705,7 +1737,7 @@ impl eframe::App for VideoAgentApp {
                     if !has_execution_budget(&task.usage, &task.limits) {
                         banner(ui, Tone::Danger, "EXECUTION BUDGET EXHAUSTED · Saved records remain readable, but further processing is locked. Reopening does not reverify sources or outputs.");
                         if let Some(error) = &task.last_error {
-                            ui.label(RichText::new(format!("Saved task state: {error}")).small().color(WARNING));
+                            ui.label(RichText::new(format!("Saved task state: {error}")).small().color(theme::warning()));
                         }
                         ui.add_space(10.0);
                     }
@@ -1753,9 +1785,13 @@ impl Drop for VideoAgentApp {
 }
 
 fn title(ui: &mut egui::Ui, heading: &str, subtitle: &str) {
-    ui.label(RichText::new(heading).font(theme::bold(26.0)).color(TEXT));
+    ui.label(
+        RichText::new(heading)
+            .font(theme::bold(26.0))
+            .color(theme::text()),
+    );
     ui.add_space(-4.0);
-    ui.add(egui::Label::new(RichText::new(subtitle).size(14.0).color(MUTED)).wrap(true));
+    ui.add(egui::Label::new(RichText::new(subtitle).size(14.0).color(theme::muted())).wrap(true));
     ui.add_space(16.0);
 }
 
@@ -1783,23 +1819,26 @@ fn step_section(
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
             ui.painter()
-                .circle_filled(rect.center(), 12.0, theme::ACCENT_SOFT);
+                .circle_filled(rect.center(), 12.0, theme::accent_soft());
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 number.to_string(),
                 theme::semibold(12.0),
-                ACCENT,
+                theme::accent(),
             );
             ui.label(
                 RichText::new(heading)
                     .font(theme::semibold(15.0))
-                    .color(TEXT),
+                    .color(theme::text()),
             );
         });
         ui.horizontal(|ui| {
             ui.add_space(32.0);
-            ui.add(egui::Label::new(RichText::new(description).size(12.5).color(MUTED)).wrap(true));
+            ui.add(
+                egui::Label::new(RichText::new(description).size(12.5).color(theme::muted()))
+                    .wrap(true),
+            );
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -1816,9 +1855,9 @@ fn step_section(
 /// Full-width tinted notice.
 fn banner(ui: &mut egui::Ui, tone: Tone, text: &str) {
     let (fill, color) = match tone {
-        Tone::Danger => (theme::DANGER_SOFT, theme::DANGER),
-        Tone::Warning => (theme::WARNING_SOFT, WARNING),
-        _ => (theme::ACCENT_SOFT, ACCENT),
+        Tone::Danger => (theme::danger_soft(), theme::danger()),
+        Tone::Warning => (theme::warning_soft(), theme::warning()),
+        _ => (theme::accent_soft(), theme::accent()),
     };
     egui::Frame::none()
         .fill(fill)
@@ -1841,20 +1880,25 @@ fn meter(ui: &mut egui::Ui, label: &str, used: f64, limit: f64, text: String) ->
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.spacing_mut().interact_size.y = 16.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(label).size(12.5).color(TEXT_2));
+            ui.label(RichText::new(label).size(12.5).color(theme::text_2()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(text).monospace().size(11.5).color(TEXT));
+                ui.label(
+                    RichText::new(text)
+                        .monospace()
+                        .size(11.5)
+                        .color(theme::text()),
+                );
             });
         });
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 2.0, theme::HOVER);
+        ui.painter().rect_filled(rect, 2.0, theme::hover());
         let color = if fraction >= 0.9 {
-            theme::DANGER
+            theme::danger()
         } else if fraction >= 0.7 {
-            WARNING
+            theme::warning()
         } else {
-            ACCENT
+            theme::accent()
         };
         if fraction > 0.0 {
             let mut bar = rect;
@@ -2056,20 +2100,6 @@ fn status_label(status: TaskStatus) -> &'static str {
         TaskStatus::Failed => "Failed · inspect error and resume",
         TaskStatus::Stale => "Stale source · cannot export",
     }
-}
-
-fn open_native(path: &Path) -> std::result::Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let mut command = Command::new("open");
-    #[cfg(target_os = "windows")]
-    let mut command = Command::new("explorer");
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let mut command = Command::new("xdg-open");
-    command
-        .arg(path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Could not open media/folder: {error}"))
 }
 
 #[cfg(test)]

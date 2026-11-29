@@ -151,7 +151,7 @@ impl ProfilesTab {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         if let Some(error) = &self.initialization_error {
-            ui.colored_label(theme::DANGER, error);
+            ui.colored_label(theme::danger(), error);
             ui.label(
                 "Profile actions are unavailable. Check the profile directory and restart the app.",
             );
@@ -264,76 +264,103 @@ impl ProfilesTab {
                 );
             });
         } else {
-            ui.label("Select a profile:");
-
-            ComboBox::from_id_source("profile_selection")
-                .selected_text(if self.selected_profile_name.is_empty() {
-                    "Select a profile".to_string()
-                } else {
-                    self.selected_profile_name.clone()
-                })
-                .show_ui(ui, |ui| {
-                    for name in &profiles {
-                        if ui
-                            .selectable_label(self.selected_profile_name == *name, name)
-                            .clicked()
-                        {
-                            self.selected_profile_name = name.clone();
+            theme::field(ui, "Profile", |ui| {
+                ComboBox::from_id_source("profile_selection")
+                    .width(260.0)
+                    .selected_text(if self.selected_profile_name.is_empty() {
+                        "Choose a profile".to_string()
+                    } else {
+                        self.selected_profile_name.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        for name in &profiles {
+                            if ui
+                                .selectable_label(self.selected_profile_name == *name, name)
+                                .clicked()
+                            {
+                                self.selected_profile_name = name.clone();
+                            }
                         }
-                    }
-                });
+                    });
+            });
 
-            // Show profile details if selected
             if !self.selected_profile_name.is_empty() {
-                ui.separator();
-
                 match self.manager().and_then(|manager| {
                     Ok(manager.load_profile(&self.selected_profile_name, profile_type)?)
                 }) {
                     Ok(profile) => {
-                        ui.heading("Profile Details");
-                        ui.label(format!("Name: {}", profile.name));
-                        if let Some(desc) = &profile.description {
-                            ui.label(format!("Description: {}", desc));
-                        }
-                        ui.label(format!("Created: {}", profile.created));
-                        ui.label(format!("Last Modified: {}", profile.last_modified));
-
-                        ui.separator();
-                        ui.label("Parameters:");
-                        let mut parameters: Vec<_> = profile.parameters.iter().collect();
-                        parameters.sort_by(|a, b| a.0.cmp(b.0));
-                        for (key, value) in parameters {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("{}:", key));
-                                ui.label(value);
-                            });
-                        }
-                        ui.separator();
+                        theme::well().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(&profile.name)
+                                    .font(theme::semibold(14.0))
+                                    .color(theme::text()),
+                            );
+                            if let Some(desc) = &profile.description {
+                                theme::hint(ui, desc);
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Created {} · modified {}",
+                                    profile.created.format("%Y-%m-%d %H:%M"),
+                                    profile.last_modified.format("%Y-%m-%d %H:%M")
+                                ))
+                                .size(12.0)
+                                .color(theme::muted()),
+                            );
+                            ui.add_space(4.0);
+                            let mut parameters: Vec<_> = profile.parameters.iter().collect();
+                            parameters.sort_by(|a, b| a.0.cmp(b.0));
+                            egui::Grid::new("profile_parameters")
+                                .num_columns(2)
+                                .spacing([18.0, 6.0])
+                                .show(ui, |ui| {
+                                    for (key, value) in parameters {
+                                        ui.label(
+                                            egui::RichText::new(key)
+                                                .size(12.5)
+                                                .color(theme::muted()),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(value)
+                                                .monospace()
+                                                .color(theme::text()),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                         let built_in = !matches!(profile.profile_type, ProfileType::Custom(_));
                         let processing = *self.processing.lock().unwrap();
-                        if ui
-                            .add_enabled(!processing && built_in, egui::Button::new("Use in Batch"))
-                            .clicked()
-                        {
-                            self.pending_batch_profile = Some(profile);
-                        }
-                        if !built_in {
-                            ui.label("Custom profiles can be stored and exported, but cannot run in Batch.");
-                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !processing && built_in,
+                                    theme::primary_button("Use in batch"),
+                                )
+                                .clicked()
+                            {
+                                self.pending_batch_profile = Some(profile);
+                            }
+                            if !built_in {
+                                theme::hint(
+                                    ui,
+                                    "Custom profiles can be stored and exported, but not run in a batch.",
+                                );
+                            }
+                        });
                     }
                     Err(e) => {
-                        ui.label(format!("Error loading profile: {}", e));
+                        theme::hint(ui, &format!("Error loading profile: {e}"));
                     }
                 }
             }
         }
 
+        ui.add_space(4.0);
         ui.separator();
-
-        // Action buttons
-        ui.horizontal(|ui| {
-            if ui.add(theme::primary_button("New profile")).clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(theme::secondary_button("+ New profile")).clicked() {
                 self.edit_mode = EditMode::Create;
                 self.profile_name = String::new();
                 self.profile_description = String::new();
@@ -341,103 +368,102 @@ impl ProfilesTab {
                     default_profile_parameters(&self.selected_profile_type.to_profile_type());
                 self.editing_profile = None;
             }
-
+            if ui.add(theme::secondary_button("Import…")).clicked() {
+                self.edit_mode = EditMode::Import;
+                self.import_path = String::new();
+            }
             if !self.selected_profile_name.is_empty() {
+                if ui.add(theme::secondary_button("Export…")).clicked() {
+                    self.edit_mode = EditMode::Export;
+                    self.export_path = String::new();
+                }
                 if ui.add(theme::secondary_button("Edit")).clicked() {
-                    // Load profile for editing
                     self.edit_mode = EditMode::Edit;
                     self.load_profile_for_editing();
                 }
-
                 if ui.add(theme::danger_button("Delete")).clicked() {
                     self.edit_mode = EditMode::Delete;
                 }
             }
         });
+    }
 
-        ui.separator();
+    fn form_title(ui: &mut Ui, title: &str, description: &str) {
+        ui.label(
+            egui::RichText::new(title)
+                .font(theme::semibold(15.0))
+                .color(theme::text()),
+        );
+        ui.add_space(-6.0);
+        theme::hint(ui, description);
+        ui.add_space(6.0);
+    }
 
-        // Import/Export buttons
+    fn form_actions(&mut self, ui: &mut Ui, primary: egui::Button<'static>) -> bool {
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.add(theme::secondary_button("Import…")).clicked() {
-                self.edit_mode = EditMode::Import;
-                self.import_path = String::new();
+            let confirmed = ui.add(primary).clicked();
+            if ui.add(theme::ghost_button("Cancel")).clicked() {
+                self.edit_mode = EditMode::None;
             }
-
-            if !self.selected_profile_name.is_empty()
-                && ui.add(theme::secondary_button("Export…")).clicked()
-            {
-                self.edit_mode = EditMode::Export;
-                self.export_path = String::new();
-            }
-        });
+            confirmed
+        })
+        .inner
     }
 
     fn show_create_profile(&mut self, ui: &mut Ui) {
-        ui.heading("Create New Profile");
-
+        Self::form_title(
+            ui,
+            "New profile",
+            "Save these settings under a name to reuse them in batches.",
+        );
         self.profile_edit_form(ui);
-
-        ui.separator();
-
-        ui.horizontal(|ui| {
-            if ui.add(theme::primary_button("Create")).clicked() {
-                self.create_profile();
-            }
-
-            if ui.add(theme::ghost_button("Cancel")).clicked() {
-                self.edit_mode = EditMode::None;
-            }
-        });
+        if self.form_actions(ui, theme::primary_button("Create profile")) {
+            self.create_profile();
+        }
     }
 
     fn show_edit_profile(&mut self, ui: &mut Ui) {
-        ui.heading(format!("Edit Profile: {}", self.selected_profile_name));
-
+        Self::form_title(
+            ui,
+            &format!("Edit “{}”", self.selected_profile_name),
+            "Changes replace the saved profile.",
+        );
         self.profile_edit_form(ui);
-
-        ui.separator();
-
-        ui.horizontal(|ui| {
-            if ui.add(theme::primary_button("Save changes")).clicked() {
-                self.update_profile();
-            }
-
-            if ui.add(theme::ghost_button("Cancel")).clicked() {
-                self.edit_mode = EditMode::None;
-            }
-        });
+        if self.form_actions(ui, theme::primary_button("Save changes")) {
+            self.update_profile();
+        }
     }
 
     fn show_delete_profile(&mut self, ui: &mut Ui) {
-        ui.heading("Delete Profile");
-
-        ui.label(format!(
-            "Are you sure you want to delete profile '{}'?",
-            self.selected_profile_name
-        ));
-        ui.label("This action cannot be undone.");
-
-        ui.separator();
-
-        ui.horizontal(|ui| {
-            if ui.add(theme::danger_button("Delete profile")).clicked() {
-                self.delete_profile();
-            }
-
-            if ui.add(theme::ghost_button("Cancel")).clicked() {
-                self.edit_mode = EditMode::None;
-            }
-        });
+        Self::form_title(ui, "Delete profile", "This cannot be undone.");
+        egui::Frame::none()
+            .fill(theme::danger_soft())
+            .rounding(theme::RADIUS)
+            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "“{}” will be removed from this device.",
+                        self.selected_profile_name
+                    ))
+                    .color(theme::danger()),
+                );
+            });
+        if self.form_actions(ui, theme::danger_button("Delete profile")) {
+            self.delete_profile();
+        }
     }
 
     fn show_import_profile(&mut self, ui: &mut Ui) {
-        ui.heading("Import Profile");
-
-        ui.horizontal(|ui| {
-            ui.label("Profile File:");
-            crate::theme::text_input(ui, &mut self.import_path);
-            if ui.button("Browse").clicked() {
+        Self::form_title(
+            ui,
+            "Import profile",
+            "Load a profile exported from Video Toolkit as JSON.",
+        );
+        theme::field(ui, "Profile file", |ui| {
+            if theme::path_input(ui, &mut self.import_path, "A .json profile") {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("JSON Files", &["json"])
                     .pick_file()
@@ -446,102 +472,82 @@ impl ProfilesTab {
                 }
             }
         });
-
-        ui.separator();
-
-        ui.horizontal(|ui| {
-            if ui.add(theme::primary_button("Import")).clicked() {
-                self.import_profile();
-            }
-
-            if ui.add(theme::ghost_button("Cancel")).clicked() {
-                self.edit_mode = EditMode::None;
-            }
-        });
+        if self.form_actions(ui, theme::primary_button("Import")) {
+            self.import_profile();
+        }
     }
 
     fn show_export_profile(&mut self, ui: &mut Ui) {
-        ui.heading("Export Profile");
-
-        ui.label(format!("Exporting profile: {}", self.selected_profile_name));
-
-        ui.horizontal(|ui| {
-            ui.label("Save to:");
-            crate::theme::text_input(ui, &mut self.export_path);
-            if ui.button("Browse").clicked() {
+        Self::form_title(
+            ui,
+            &format!("Export “{}”", self.selected_profile_name),
+            "Save the profile as a portable JSON file.",
+        );
+        theme::field(ui, "Save to", |ui| {
+            if theme::path_input(ui, &mut self.export_path, "profile.json") {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("JSON Files", &["json"])
                     .save_file()
                 {
                     self.export_path = path.to_string_lossy().to_string();
-
-                    // Add .json extension if missing
                     if !self.export_path.ends_with(".json") {
                         self.export_path.push_str(".json");
                     }
                 }
             }
         });
-
-        ui.separator();
-
-        ui.horizontal(|ui| {
-            if ui.add(theme::primary_button("Export")).clicked() {
-                self.export_profile();
-            }
-
-            if ui.add(theme::ghost_button("Cancel")).clicked() {
-                self.edit_mode = EditMode::None;
-            }
-        });
+        if self.form_actions(ui, theme::primary_button("Export")) {
+            self.export_profile();
+        }
     }
 
     fn profile_edit_form(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Name:");
-            crate::theme::text_input(ui, &mut self.profile_name);
+        theme::field(ui, "Name", |ui| {
+            theme::text_input(ui, &mut self.profile_name);
         });
-
-        ui.horizontal(|ui| {
-            ui.label("Description:");
-            crate::theme::text_input(ui, &mut self.profile_description);
+        theme::field(ui, "Description", |ui| {
+            theme::wide_input(ui, &mut self.profile_description, "Optional");
         });
-
-        ui.separator();
-        ui.label("Parameters:");
-
+        theme::field(ui, "Parameters", |ui| {
+            theme::hint(ui, "Key and value pairs passed to the operation.");
+        });
         let mut remove_idx = None;
         for (i, (key, value)) in self.profile_parameters.iter_mut().enumerate() {
             ui.horizontal(|ui| {
-                let mut key_clone = key.clone();
-                ui.add_sized(
-                    egui::vec2(150.0, 0.0),
-                    egui::TextEdit::singleline(&mut key_clone),
+                ui.add_space(168.0);
+                ui.add(
+                    egui::TextEdit::singleline(key)
+                        .margin(egui::vec2(10.0, 7.0))
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("key")
+                        .desired_width(160.0),
                 );
-                *key = key_clone;
-                ui.label("=");
-                let mut value_clone = value.clone();
-                ui.add_sized(
-                    egui::vec2(250.0, 0.0),
-                    egui::TextEdit::singleline(&mut value_clone),
+                ui.label(egui::RichText::new("=").color(theme::muted()));
+                ui.add(
+                    egui::TextEdit::singleline(value)
+                        .margin(egui::vec2(10.0, 7.0))
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("value")
+                        .desired_width((ui.available_width() - 40.0).max(120.0)),
                 );
-                *value = value_clone;
-
-                if ui.button("Remove").clicked() {
+                if ui
+                    .add(theme::IconButton::new(Icon::Close))
+                    .on_hover_text("Remove parameter")
+                    .clicked()
+                {
                     remove_idx = Some(i);
                 }
             });
         }
-
-        // Remove parameter if requested
         if let Some(idx) = remove_idx {
             self.profile_parameters.remove(idx);
         }
-
-        // Add parameter button
-        if ui.add(theme::secondary_button("+ Add parameter")).clicked() {
-            self.profile_parameters.push((String::new(), String::new()));
-        }
+        ui.horizontal(|ui| {
+            ui.add_space(168.0);
+            if ui.add(theme::secondary_button("+ Add parameter")).clicked() {
+                self.profile_parameters.push((String::new(), String::new()));
+            }
+        });
     }
 
     fn load_profile_for_editing(&mut self) {

@@ -13,6 +13,7 @@ common = { path = "../common" }
 file_conversion = { path = "../file_conversion" }
 file_workflows = { path = "../file_workflows" }
 serde_json = "1.0"
+directories = "5.0"
 batch_processing = { path = "../batch_processing" }
 profile_system = { path = "../profile_system" }
 plugin_system = { path = "../plugin_system" }

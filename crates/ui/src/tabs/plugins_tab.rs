@@ -89,7 +89,7 @@ impl PluginsTab {
             Some("Plugins found in your plugin folder."),
             |ui| {
                 ui.horizontal(|ui| {
-                    theme::icon(ui, Icon::Folder, 16.0, theme::MUTED);
+                    theme::icon(ui, Icon::Folder, 16.0, theme::muted());
                     let width = (ui.available_width() - 90.0).max(80.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.plugin_directory)
@@ -123,49 +123,57 @@ impl PluginsTab {
                 } else {
                     let mut clicked_idx = None;
                     let current_selected = self.selected_plugin_index;
-                    ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                        for (i, plugin) in self.plugin_list.iter().enumerate() {
-                            let is_selected = current_selected == Some(i);
-                            let response = egui::Frame::none()
-                                .fill(if is_selected {
-                                    theme::ACCENT_SOFT
-                                } else {
-                                    theme::SUNKEN
-                                })
-                                .stroke(egui::Stroke::new(
-                                    1.0_f32,
-                                    if is_selected {
-                                        theme::ACCENT_LINE
+                    ScrollArea::vertical()
+                        .max_height(260.0)
+                        .min_scrolled_height(260.0)
+                        .show(ui, |ui| {
+                            for (i, plugin) in self.plugin_list.iter().enumerate() {
+                                let is_selected = current_selected == Some(i);
+                                let response = egui::Frame::none()
+                                    .fill(if is_selected {
+                                        theme::accent_soft()
                                     } else {
-                                        theme::LINE
-                                    },
-                                ))
-                                .rounding(theme::RADIUS)
-                                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        theme::icon_tile(ui, Icon::Grid, theme::HUE_DOWNLOAD, 26.0);
-                                        ui.label(
-                                            egui::RichText::new(&plugin.name)
-                                                .font(theme::semibold(13.0))
-                                                .color(theme::TEXT),
-                                        );
-                                        theme::badge(
-                                            ui,
-                                            &format!("v{}", plugin.version),
-                                            Tone::Neutral,
-                                        );
-                                    });
-                                })
-                                .response
-                                .interact(egui::Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if response.clicked() {
-                                clicked_idx = Some(i);
+                                        theme::sunken()
+                                    })
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        if is_selected {
+                                            theme::accent_line()
+                                        } else {
+                                            theme::line()
+                                        },
+                                    ))
+                                    .rounding(theme::RADIUS)
+                                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            theme::icon_tile(
+                                                ui,
+                                                Icon::Grid,
+                                                theme::hue_download(),
+                                                26.0,
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&plugin.name)
+                                                    .font(theme::semibold(13.0))
+                                                    .color(theme::text()),
+                                            );
+                                            theme::badge(
+                                                ui,
+                                                &format!("v{}", plugin.version),
+                                                Tone::Neutral,
+                                            );
+                                        });
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if response.clicked() {
+                                    clicked_idx = Some(i);
+                                }
                             }
-                        }
-                    });
+                        });
                     if let Some(idx) = clicked_idx {
                         if current_selected == Some(idx) {
                             self.selected_plugin_index = None;
@@ -184,7 +192,7 @@ impl PluginsTab {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.plugin_path)
                         .margin(egui::vec2(10.0, 7.0))
-                        .hint_text(egui::RichText::new("Plugin file").color(theme::FAINT))
+                        .hint_text(egui::RichText::new("Plugin file").color(theme::faint()))
                         .desired_width(width),
                 );
                 if ui.add(theme::secondary_button("Browse")).clicked() {
@@ -209,13 +217,13 @@ impl PluginsTab {
                 let plugin = &self.plugin_list[index];
 
                 ui.horizontal(|ui| {
-                    theme::icon_tile(ui, Icon::Grid, theme::HUE_DOWNLOAD, 40.0);
+                    theme::icon_tile(ui, Icon::Grid, theme::hue_download(), 40.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
                             egui::RichText::new(&plugin.name)
                                 .font(theme::bold(18.0))
-                                .color(theme::TEXT),
+                                .color(theme::text()),
                         );
                         ui.label(
                             egui::RichText::new(format!(
@@ -223,7 +231,7 @@ impl PluginsTab {
                                 plugin.version, plugin.author, plugin.api_version
                             ))
                             .size(12.5)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                         );
                     });
                 });
@@ -248,14 +256,17 @@ impl PluginsTab {
                                 }
 
                                 let required_text = if info.required { " (*)" } else { "" };
-                                ui.label(format!("{}{}:", info.name, required_text));
+                                ui.label(
+                                    egui::RichText::new(format!("{}{}", info.name, required_text))
+                                        .color(theme::text_2()),
+                                );
 
                                 // Update parameter value
                                 let (_, value) = &mut self.execution_parameters[i];
                                 crate::theme::text_input(ui, value);
 
                                 // Parameter description
-                                ui.label(&info.description);
+                                theme::hint(ui, &info.description);
                                 ui.end_row();
                             }
                         });

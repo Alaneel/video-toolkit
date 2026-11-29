@@ -1,8 +1,8 @@
 //! Explicit end-to-end checks against installed FFmpeg / ImageMagick.
 //! Run with: cargo test -p file_conversion --test real_tools -- --ignored
 use file_conversion::{
-    convert, dependencies, output_requests, run_queue, CancelToken, ConversionRequest, JobState,
-    TargetFormat,
+    convert, dependencies, output_requests, preview, run_queue, CancelToken, ConversionRequest,
+    JobState, TargetFormat,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -305,4 +305,46 @@ fn imagemagick_heic_and_heif_inputs_convert_to_jpg_and_png() {
     assert_eq!(TargetFormat::all().len(), 13);
     assert!("heic".parse::<TargetFormat>().is_err());
     assert!("heif".parse::<TargetFormat>().is_err());
+}
+
+#[test]
+#[ignore = "requires installed FFmpeg and ffprobe"]
+fn video_previews_report_size_duration_and_a_cropped_jpeg_frame() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = fixture_video(directory.path());
+    let result = preview(&input, 112, 80, &CancelToken::default()).unwrap();
+    assert_eq!(result.summary.width, Some(32));
+    assert_eq!(result.summary.height, Some(24));
+    let duration = result.summary.duration.unwrap();
+    assert!((0.3..0.6).contains(&duration), "{duration}");
+    let jpeg = result.thumbnail.expect("a frame is decoded");
+    assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert_eq!(
+        fs::read_dir(directory.path()).unwrap().count(),
+        1,
+        "nothing written beside the input"
+    );
+}
+
+#[test]
+#[ignore = "requires installed ImageMagick"]
+fn imagemagick_previews_report_pixel_size_and_a_jpeg_thumbnail() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = fixture_image(directory.path());
+    let result = preview(&input, 112, 80, &CancelToken::default()).unwrap();
+    assert_eq!(
+        (result.summary.width, result.summary.height),
+        (Some(2), Some(2))
+    );
+    assert_eq!(result.summary.duration, None);
+    assert!(result.thumbnail.unwrap().starts_with(&[0xFF, 0xD8, 0xFF]));
+}
+
+#[test]
+#[ignore = "requires installed FFmpeg and ffprobe"]
+fn previews_refuse_a_playlist_disguised_as_media() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("playlist.mp4");
+    fs::write(&input, b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nhttp://127.0.0.1:1/never-request-this.ts\n#EXT-X-ENDLIST\n").unwrap();
+    assert!(preview(&input, 112, 80, &CancelToken::default()).is_err());
 }

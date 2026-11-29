@@ -1,4 +1,5 @@
-use crate::theme::{self, Icon, LINE, MUTED, SURFACE, TEXT};
+use crate::theme::{self, Icon};
+use crate::toast;
 use eframe::egui::{self, Color32, RichText, Ui};
 use file_conversion::{CancelToken, JobState};
 use file_workflows::{
@@ -37,10 +38,10 @@ impl Studio {
     }
     pub fn color(self) -> Color32 {
         match self {
-            Self::Pdf => theme::HUE_PDF,
-            Self::Subtitles => theme::HUE_SUBTITLE,
-            Self::Documents => theme::HUE_DOCUMENT,
-            Self::Downloads => theme::HUE_DOWNLOAD,
+            Self::Pdf => theme::hue_pdf(),
+            Self::Subtitles => theme::hue_subtitle(),
+            Self::Documents => theme::hue_document(),
+            Self::Downloads => theme::hue_download(),
         }
     }
     pub fn blurb(self) -> &'static str {
@@ -344,6 +345,18 @@ impl WorkflowTab {
     pub fn is_running(&self) -> bool {
         self.receiver.is_some()
     }
+    /// Open the system file picker for the current tool.
+    pub fn pick_files(&mut self) {
+        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+            self.import(paths);
+        }
+    }
+
+    /// The studio currently shown, for drop-target hints.
+    pub fn studio_title(&self) -> &'static str {
+        self.studio.title()
+    }
+
     pub fn open(&mut self, kind: WorkflowKind, inputs: Vec<PathBuf>) {
         if self.is_running() {
             return;
@@ -388,6 +401,17 @@ impl WorkflowTab {
                         "Queue finished. Check the results for details.".into()
                     });
                     *self.status.lock().unwrap() = self.notice.clone().unwrap();
+                    let kind = if report.success() {
+                        toast::Kind::Success
+                    } else {
+                        toast::Kind::Warning
+                    };
+                    let text = self.notice.clone().unwrap_or_default();
+                    match self.queue.iter().find_map(|job| job.outputs.first()) {
+                        Some(output) => toast::with_reveal(ctx, kind, text, output.clone()),
+                        None => toast::notify(ctx, kind, text),
+                    }
+                    toast::request_attention(ctx);
                     self.finish_worker();
                     break;
                 }
@@ -403,6 +427,7 @@ impl WorkflowTab {
                     }
                     self.notice = Some("Task worker stopped unexpectedly".into());
                     *self.status.lock().unwrap() = self.notice.clone().unwrap();
+                    toast::error(ctx, "The task worker stopped unexpectedly.");
                     *self.processing.lock().unwrap() = false;
                     self.finish_worker();
                     break;
@@ -443,8 +468,8 @@ impl WorkflowTab {
             .show(ui, |ui| {
                 let width = ui.available_width();
                 let height = ui.available_height().max(240.0);
-                if width >= 900.0 {
-                    let queue_width = 320.0;
+                if width >= 760.0 {
+                    let queue_width = (width * 0.3).clamp(260.0, 320.0);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.allocate_ui_with_layout(
@@ -466,23 +491,21 @@ impl WorkflowTab {
                         );
                     });
                 } else {
-                    let form_height = (height * 0.6).clamp(160.0, (height - 172.0).max(160.0));
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, form_height),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            self.scrolling_workspace(ui, editable, form_height);
-                        },
-                    );
-                    ui.add_space(12.0);
-                    let queue_height = (height - form_height - 12.0).max(160.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, queue_height),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            self.queue_ui(ui, queue_height);
-                        },
-                    );
+                    // Narrow windows: one scrolling page, queue after the form.
+                    egui::ScrollArea::vertical()
+                        .id_source("workflow_narrow")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.workspace(ui, editable);
+                            egui::Frame::none()
+                                .inner_margin(egui::Margin {
+                                    left: 40.0,
+                                    right: 0.0,
+                                    top: 0.0,
+                                    bottom: 32.0,
+                                })
+                                .show(ui, |ui| self.queue_ui(ui, 380.0));
+                        });
                 }
             });
     }
@@ -612,20 +635,21 @@ impl WorkflowTab {
                     ui.label(
                         RichText::new("Another task is running")
                             .size(12.0)
-                            .color(MUTED),
+                            .color(theme::muted()),
                     );
                 }
                 if let Some(notice) = &self.notice {
                     ui.add_space(8.0);
                     ui.add(
-                        egui::Label::new(RichText::new(notice).size(12.0).color(MUTED)).wrap(true),
+                        egui::Label::new(RichText::new(notice).size(12.0).color(theme::muted()))
+                            .wrap(true),
                     );
                 }
                 ui.add_space(14.0);
                 ui.collapsing(
                     RichText::new("Tool availability")
                         .font(theme::semibold(13.0))
-                        .color(theme::TEXT_2),
+                        .color(theme::text_2()),
                     |ui| {
                         for dependency in file_workflows::dependencies() {
                             ui.label(
@@ -639,7 +663,7 @@ impl WorkflowTab {
                                     }
                                 ))
                                 .size(12.0)
-                                .color(MUTED),
+                                .color(theme::muted()),
                             )
                             .on_hover_text(
                                 dependency
@@ -664,9 +688,9 @@ impl WorkflowTab {
                 rect,
                 theme::RADIUS_LG,
                 if hovered {
-                    theme::ACCENT_SOFT
+                    theme::accent_soft()
                 } else {
-                    theme::SUNKEN
+                    theme::sunken()
                 },
             );
             theme::dashed_rect(
@@ -676,9 +700,9 @@ impl WorkflowTab {
                 egui::Stroke::new(
                     1.2_f32,
                     if hovered {
-                        theme::ACCENT
+                        theme::accent()
                     } else {
-                        theme::LINE_STRONG
+                        theme::line_strong()
                     },
                 ),
             );
@@ -687,7 +711,12 @@ impl WorkflowTab {
                 egui::vec2(40.0, 40.0),
             );
             theme::paint_shadow(painter, tile, 11.0);
-            painter.rect(tile, 11.0, SURFACE, egui::Stroke::new(1.0_f32, LINE));
+            painter.rect(
+                tile,
+                11.0,
+                theme::surface(),
+                egui::Stroke::new(1.0_f32, theme::line()),
+            );
             theme::paint_icon(
                 painter,
                 tile.shrink(11.0),
@@ -703,7 +732,7 @@ impl WorkflowTab {
                     "Drop files or folders here"
                 },
                 theme::semibold(15.0),
-                TEXT,
+                theme::text(),
             );
             let y = rect.top() + 130.0;
             if ui
@@ -763,7 +792,8 @@ impl WorkflowTab {
             let mut remove = None;
             egui::ScrollArea::vertical()
                 .id_source("workflow_inputs")
-                .max_height(155.0)
+                .max_height(160.0)
+                .min_scrolled_height(160.0)
                 .show(ui, |ui| {
                     for (index, path) in self.inputs.iter().enumerate() {
                         ui.horizontal(|ui| {
@@ -782,8 +812,8 @@ impl WorkflowTab {
                                 },
                             );
                             if ui
-                                .add(theme::ghost_button("✕"))
-                                .on_hover_text("Remove")
+                                .add(theme::IconButton::new(Icon::Close))
+                                .on_hover_text("Remove from the list")
                                 .clicked()
                             {
                                 remove = Some(index);
@@ -801,7 +831,7 @@ impl WorkflowTab {
                 ui.label(
                     RichText::new("Files are combined in the order shown.")
                         .size(11.0)
-                        .color(MUTED),
+                        .color(theme::muted()),
                 );
                 ui.horizontal(|ui| {
                     if ui.add(theme::small_button("Reverse order")).clicked() {
@@ -829,7 +859,7 @@ impl WorkflowTab {
                 "Download video or audio from a supported media link."
             })
             .size(12.0)
-            .color(MUTED),
+            .color(theme::muted()),
         );
         field(ui, "Filename (optional)", &mut self.form.filename);
     }
@@ -842,7 +872,7 @@ impl WorkflowTab {
                     ui.label(
                         RichText::new("Combine the selected files into one PDF.")
                             .size(12.0)
-                            .color(MUTED),
+                            .color(theme::muted()),
                     );
                 }
                 PdfSplit => {
@@ -856,7 +886,7 @@ impl WorkflowTab {
                     ui.label(
                         RichText::new("Separate output files with ; — for example 1-2; 3-5")
                             .size(11.0)
-                            .color(MUTED),
+                            .color(theme::muted()),
                     );
                 }
                 PdfRotate => {
@@ -877,7 +907,7 @@ impl WorkflowTab {
                     ui.label(
                         RichText::new("Smaller files can reduce image quality.")
                             .size(11.0)
-                            .color(MUTED),
+                            .color(theme::muted()),
                     );
                 }
                 PdfWatermark => {
@@ -894,7 +924,7 @@ impl WorkflowTab {
                     });
                 }
                 PdfMetadata => {
-                    ui.checkbox(&mut self.form.strip, "Remove existing metadata");
+                    theme::checkbox(ui, &mut self.form.strip, "Remove existing metadata");
                     field(ui, "Title", &mut self.form.title);
                     field(ui, "Author", &mut self.form.author);
                     field(ui, "Subject", &mut self.form.subject);
@@ -908,7 +938,7 @@ impl WorkflowTab {
                     });
                 }
                 PdfToText => {
-                    ui.label(RichText::new("Extract selectable text. Scanned pages need OCR, which is not included.").size(12.0).color(MUTED));
+                    ui.label(RichText::new("Extract selectable text. Scanned pages need OCR, which is not included.").size(12.0).color(theme::muted()));
                 }
                 SubtitleConvert | SubtitleShift | SubtitleFps | SubtitleClean => {
                     choice(
@@ -939,7 +969,7 @@ impl WorkflowTab {
                             "Text and timing only. Styles and karaoke are not preserved.",
                         )
                         .size(11.0)
-                        .color(MUTED),
+                        .color(theme::muted()),
                     );
                     if kind != SubtitleFps
                         && (self.form.format.eq_ignore_ascii_case("sub")
@@ -965,7 +995,7 @@ impl WorkflowTab {
                                 );
                             });
                         }
-                        ui.label(RichText::new("Embedded FPS headers take precedence. Frame numbering changes without retiming.").size(11.0).color(MUTED));
+                        ui.label(RichText::new("Embedded FPS headers take precedence. Frame numbering changes without retiming.").size(11.0).color(theme::muted()));
                     }
                     match kind {
                         SubtitleShift => {
@@ -991,7 +1021,11 @@ impl WorkflowTab {
                             });
                         }
                         SubtitleClean => {
-                            ui.checkbox(&mut self.form.clean, "Remove styling and formatting tags");
+                            theme::checkbox(
+                                ui,
+                                &mut self.form.clean,
+                                "Remove styling and formatting tags",
+                            );
                         }
                         _ => {}
                     }
@@ -1028,7 +1062,11 @@ impl WorkflowTab {
             }
             if matches!(kind, PdfRotate | PdfWatermark | PdfToImages | PdfToText) {
                 field(ui, "Pages (blank = all)", &mut self.form.pages);
-                ui.label(RichText::new("Example: 1,3-5").size(11.0).color(MUTED));
+                ui.label(
+                    RichText::new("Example: 1,3-5")
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
             }
         });
     }
@@ -1210,8 +1248,8 @@ impl WorkflowTab {
     }
     fn queue_ui(&mut self, ui: &mut Ui, height: f32) {
         egui::Frame::none()
-            .fill(theme::SUNKEN)
-            .stroke(egui::Stroke::new(1.0_f32, LINE))
+            .fill(theme::sunken())
+            .stroke(egui::Stroke::new(1.0_f32, theme::line()))
             .rounding(theme::RADIUS_LG)
             .inner_margin(18.0)
             .show(ui, |ui| {
@@ -1222,7 +1260,7 @@ impl WorkflowTab {
                     ui.label(
                         RichText::new("Queue")
                             .font(theme::semibold(15.0))
-                            .color(TEXT),
+                            .color(theme::text()),
                     );
                     if !self.pending.is_empty() {
                         theme::badge(
@@ -1292,8 +1330,10 @@ impl WorkflowTab {
                             ui.label(RichText::new(&job.title).font(theme::semibold(13.0)));
                         });
                         ui.add(
-                            egui::Label::new(RichText::new(&job.source).size(12.0).color(MUTED))
-                                .truncate(true),
+                            egui::Label::new(
+                                RichText::new(&job.source).size(12.0).color(theme::muted()),
+                            )
+                            .truncate(true),
                         )
                         .on_hover_text(&job.source);
                         let active = matches!(job.state, JobState::Running | JobState::Validating);
@@ -1316,7 +1356,7 @@ impl WorkflowTab {
                                         ui.label(
                                             RichText::new(format!("{:.0}%", job.progress * 100.0))
                                                 .size(11.0)
-                                                .color(MUTED),
+                                                .color(theme::muted()),
                                         );
                                     },
                                 );
@@ -1326,13 +1366,13 @@ impl WorkflowTab {
                             ui.add(
                                 egui::ProgressBar::new(job.progress)
                                     .desired_height(4.0)
-                                    .fill(theme::ACCENT),
+                                    .fill(theme::accent()),
                             );
                         }
                         if !job.message.is_empty() {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&job.message).size(11.0).color(MUTED),
+                                    RichText::new(&job.message).size(11.0).color(theme::muted()),
                                 )
                                 .truncate(true),
                             )
@@ -1359,21 +1399,23 @@ impl WorkflowTab {
                                     "Open"
                                 };
                                 if ui.add(theme::small_button(label)).clicked() {
-                                    if let Err(e) = open_path(output) {
+                                    if let Err(e) = crate::os::open(output) {
                                         error = Some(e.to_string());
                                     }
                                 }
-                                if ui.add(theme::small_button("Folder")).clicked() {
-                                    if let Some(parent) = output.parent() {
-                                        if let Err(e) = open_path(parent) {
-                                            error = Some(e.to_string());
-                                        }
+                                if ui
+                                    .add(theme::small_button(crate::os::reveal_label()))
+                                    .clicked()
+                                {
+                                    if let Err(e) = crate::os::reveal(output) {
+                                        error = Some(e.to_string());
                                     }
                                 }
                                 if ui.add(theme::small_button("Copy path")).clicked() {
                                     ui.output_mut(|out| {
                                         out.copied_text = output.display().to_string()
                                     });
+                                    toast::success(ui.ctx(), "Path copied");
                                 }
                             });
                         }
@@ -1514,7 +1556,7 @@ fn button(label: &str, primary: bool) -> egui::Button<'static> {
 }
 fn output_picker(ui: &mut Ui, output: &mut String) {
     ui.horizontal(|ui| {
-        theme::icon(ui, Icon::Folder, 17.0, MUTED);
+        theme::icon(ui, Icon::Folder, 17.0, theme::muted());
         let width = (ui.available_width() - 90.0).max(60.0);
         ui.allocate_ui_with_layout(
             egui::vec2(width, 28.0),
@@ -1534,37 +1576,13 @@ fn output_picker(ui: &mut Ui, output: &mut String) {
             }
         }
     });
-    ui.collapsing(RichText::new("Edit path").size(12.5).color(MUTED), |ui| {
-        theme::wide_input(ui, output, "Output folder");
-    });
+    ui.collapsing(
+        RichText::new("Edit path").size(12.5).color(theme::muted()),
+        |ui| {
+            theme::wide_input(ui, output, "Output folder");
+        },
+    );
 }
-fn open_path(path: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let mut command = std::process::Command::new("open");
-    #[cfg(target_os = "windows")]
-    let mut command = std::process::Command::new("explorer");
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = std::process::Command::new("xdg-open");
-    #[cfg(any(unix, target_os = "windows"))]
-    {
-        command
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(|_| ())
-    }
-    #[cfg(not(any(unix, target_os = "windows")))]
-    {
-        let _ = path;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Opening files is unsupported",
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

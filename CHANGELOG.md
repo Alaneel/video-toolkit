@@ -26,7 +26,23 @@ All notable changes to Video Toolkit are documented here. The project follows [S
 - Restyle every Toolkit page on that system: grouped labelled sidebar with an engine-status card, Convert quick-start cards and dashed drop zone, File tools sections, editor breadcrumbs and form cards, Batches/Profiles/Plugins cards, and Settings paths shown relative to `~`.
 - Bring the Video Agent window onto the same light theme with a numbered step bar, budget meters and tone-coded banners; all consent, budget and verification wording is unchanged.
 - OGG output falls back to FFmpeg's built-in (stereo) Vorbis encoder when the FFmpeg build lacks `libvorbis`, as current Homebrew builds do.
-- Add an opt-in `VTK_SCREENSHOT`/`VTK_PAGE` capture hook for refreshing documentation screenshots, and refresh `assets/video-toolkit-ui.png`.
+- Add dark mode: a runtime light/dark palette that follows the system appearance, with a System / Light / Dark choice in Settings that is saved and shared by both windows. Re-apply the palette when eframe swaps in stock visuals after a macOS theme change.
+- Give both windows real app icons (window, Dock and the local `.app` bundle's `.icns`).
+- Drop files on any page (with a full-window drop overlay naming the destination), `video-toolkit open <files…>` to open the desktop with files loaded, and keyboard shortcuts: ⌘1–⌘7 pages, ⌘O add files (Ctrl elsewhere).
+- Replace egui's checkboxes and radios with design-system controls (accent fill, animated check, focus ring); add icon buttons and key-cap hints.
+- Fix layout bugs found at minimum window sizes: a wrapping row that widened the Convert column, nested lists collapsing to 64 px, the File tools narrow split, truncated quick-start cards and the Agent header overflowing at 980 px.
+- Show missing engines' install commands with a Copy button; Batches settings, Profiles forms and the Agent evidence grid now use the shared form and layout components.
+- Test palette contrast (WCAG ratios for both appearances), which raised the light-mode danger colour to meet 4.5:1.
+- Add an opt-in `VTK_SCREENSHOT`/`VTK_PAGE` capture hook (sizes, themes, simulated drags and `%03d` frame recording) for refreshing documentation screenshots and the README tour GIF, and refresh `assets/video-toolkit-ui.png`.
+
+### Desktop workflow
+
+- Add a ⌘K (Ctrl+K) command palette over pages, actions, output formats, file tools and editors: word-order-independent fuzzy matching with highlighted matches, recent commands first (saved between launches), shortcut hints and full keyboard control. A Search field at the top of the sidebar opens it; `/` focuses the Convert tool search, and ⌘↵ starts a conversion.
+- Show thumbnails, resolution and duration for selected files and queued jobs, made in the background by a new `file_conversion::preview` with the conversion input restrictions, per-call timeouts and no files written beside the input.
+- Estimate the queue's time left from the work done, show overall progress in the window title, and report each verified file's size change plus the batch total and elapsed time.
+- Add toast notifications that pause on hover and while the window is in the background: queue results with a **Show in Finder** action, copied paths and install commands, engine checks, profile loads and errors. Finished queues bounce the Dock icon when the window is not focused.
+- Reveal outputs with the platform's own action (Show in Finder, Show in Explorer with the file selected, or the folder on Linux), add Open and Copy buttons, and share one process helper across Convert, File tools and the Video Agent.
+- Draw ⌘ and ↵ in shortcut hints as vector glyphs that match the UI type, and add icons for status, copy, open externally, time and appearance.
 
 ### Local file conversion
 

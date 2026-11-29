@@ -78,12 +78,12 @@ impl SplitterTab {
                 theme::text_input(ui, &mut self.prefix);
             });
             theme::field(ui, "Other sizes", |ui| {
-                ui.checkbox(&mut self.force, "Process videos that are not 1920×1080");
+                theme::checkbox(ui, &mut self.force, "Process videos that are not 1920×1080");
             });
             ui.collapsing(
                 egui::RichText::new("Advanced")
                     .font(theme::semibold(13.0))
-                    .color(theme::TEXT_2),
+                    .color(theme::text_2()),
                 |ui| {
                     theme::field(ui, "FFmpeg encode options", |ui| {
                         ui.add(
