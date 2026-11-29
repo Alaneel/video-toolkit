@@ -328,7 +328,7 @@ fn video_previews_report_size_duration_and_a_cropped_jpeg_frame() {
 
 #[test]
 #[ignore = "requires installed ImageMagick"]
-fn image_previews_report_pixel_size_and_a_jpeg_thumbnail() {
+fn imagemagick_previews_report_pixel_size_and_a_jpeg_thumbnail() {
     let directory = tempfile::tempdir().unwrap();
     let input = fixture_image(directory.path());
     let result = preview(&input, 112, 80, &CancelToken::default()).unwrap();
