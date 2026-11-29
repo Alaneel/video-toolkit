@@ -1,7 +1,12 @@
 use eframe::egui;
 use egui::{vec2, Color32, RichText, Sense, Stroke};
+use file_conversion::TargetFormat;
+use file_workflows::WorkflowKind;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+use crate::palette::{Command, Palette};
+use crate::toast;
 
 use crate::tabs::{
     batch_tab::BatchTab,
@@ -17,7 +22,10 @@ use crate::tabs::{
 };
 use crate::theme::{self, Icon, Tone};
 
-#[derive(PartialEq)]
+const SIDEBAR_WIDTH: f32 = 232.0;
+const APP_TITLE: &str = "Video Toolkit";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Convert,
     Workflows,
@@ -76,7 +84,74 @@ pub struct VideoToolKitApp {
     system_theme: Option<eframe::Theme>,
     /// Capture runs with `VTK_AUTOSTART` start the queue once.
     auto_started: bool,
+    palette: Palette,
+    /// Window title last sent, which shows conversion progress.
+    title: String,
+    /// Measured each frame; toasts sit just above the status bar.
+    status_bar_height: f32,
 }
+
+/// What a command palette entry does.
+#[derive(Clone, Copy)]
+enum Action {
+    Go(Tab),
+    Tool(WorkflowKind),
+    Format(TargetFormat),
+    AddFiles,
+    AddFolder,
+    StartConversion,
+    Appearance(theme::Appearance),
+    OpenAgent,
+    CheckEngines,
+    Link(&'static str),
+}
+
+/// Pages in the palette: page, icon, title, extra search words.
+const PAGES: [(Tab, Icon, &str, &str); 8] = [
+    (
+        Tab::Convert,
+        Icon::Home,
+        "Convert",
+        "home files queue formats",
+    ),
+    (
+        Tab::Workflows,
+        Icon::Document,
+        "File tools",
+        "pdf subtitles documents downloads",
+    ),
+    (
+        Tab::Editors,
+        Icon::Scissors,
+        "Editors",
+        "clip gif split merge trim",
+    ),
+    (
+        Tab::Agent,
+        Icon::Sparkle,
+        "Video Agent",
+        "ai edit cut highlights",
+    ),
+    (Tab::Batch, Icon::Queue, "Batches", "batch many bulk"),
+    (
+        Tab::Profiles,
+        Icon::Folder,
+        "Profiles",
+        "presets saved settings",
+    ),
+    (
+        Tab::Plugins,
+        Icon::Grid,
+        "Plugins",
+        "extensions executables",
+    ),
+    (
+        Tab::Settings,
+        Icon::Settings,
+        "Settings",
+        "preferences appearance engines about",
+    ),
+];
 
 impl Default for VideoToolKitApp {
     fn default() -> Self {
@@ -119,6 +194,15 @@ impl VideoToolKitApp {
             capture: crate::capture::Capture::from_env(),
             system_theme: None,
             auto_started: false,
+            palette: {
+                let mut palette = Palette::load();
+                if let Some(query) = crate::capture::Capture::palette_query() {
+                    palette.open(&query);
+                }
+                palette
+            },
+            title: APP_TITLE.to_string(),
+            status_bar_height: 44.0,
         }
     }
 }
@@ -198,14 +282,6 @@ const EDITOR_TOOLS: [EditorTool; 5] = [
 ];
 
 impl Tab {
-    fn same(&self, other: &Tab) -> bool {
-        std::mem::discriminant(self) == std::mem::discriminant(other)
-    }
-
-    fn copy(&self) -> Tab {
-        Tab::from_name(self.key()).unwrap_or(Tab::Convert)
-    }
-
     fn key(&self) -> &'static str {
         match self {
             Tab::Convert => "convert",
@@ -260,6 +336,34 @@ impl VideoToolKitApp {
                 input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, key))
             })
         };
+        // ⌘K toggles the palette anywhere. Ctrl+K edits text on Windows and
+        // Linux, so there it waits until no text field has focus.
+        let palette_key =
+            cfg!(target_os = "macos") || !ctx.wants_keyboard_input() || self.palette.is_open();
+        if palette_key && pressed(Key::K) {
+            self.palette.toggle();
+        }
+        // `/` jumps to the Convert search, as on GitHub and YouTube.
+        if !self.palette.is_open() && !ctx.wants_keyboard_input() {
+            let slash = ctx.input_mut(|input| {
+                let before = input.events.len();
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Text(text) if text == "/"));
+                input.events.len() != before
+            });
+            if slash {
+                self.active_tab = Tab::Convert;
+                self.convert_tab.focus_search();
+            }
+        }
+        if matches!(self.active_tab, Tab::Convert)
+            && !self.palette.is_open()
+            && self.convert_tab.can_start()
+            && pressed(Key::Enter)
+        {
+            self.convert_tab.start(ctx.clone());
+        }
         let digits = [
             Key::Num1,
             Key::Num2,
@@ -271,15 +375,12 @@ impl VideoToolKitApp {
         ];
         for (key, tab) in digits.into_iter().zip(PAGE_SHORTCUTS.iter()) {
             if pressed(key) {
-                self.active_tab = tab.copy();
+                self.active_tab = *tab;
+                self.palette.close();
             }
         }
-        // Ctrl+K edits text on Windows/Linux, so leave it to a focused field.
-        if !ctx.wants_keyboard_input() && pressed(Key::K) {
-            self.active_tab = Tab::Convert;
-            self.convert_tab.focus_search();
-        }
         if pressed(Key::O) && !self.busy() {
+            self.palette.close();
             if matches!(self.active_tab, Tab::Workflows) {
                 self.workflow_tab.pick_files();
             } else {
@@ -304,12 +405,334 @@ impl VideoToolKitApp {
             return;
         }
         if self.busy() {
-            *self.status.lock().unwrap() =
-                "Finish or cancel the running task before adding files.".into();
+            toast::warning(
+                ctx,
+                "Finish or cancel the running task before adding files.",
+            );
             return;
         }
         self.active_tab = Tab::Convert;
         self.convert_tab.add_paths(dropped);
+    }
+
+    /// Everything the command palette offers, in display order.
+    fn commands(&self) -> Vec<Command<Action>> {
+        let page_shortcut = |tab: Tab| {
+            PAGE_SHORTCUTS
+                .iter()
+                .position(|page| *page == tab)
+                .map(|index| theme::shortcut_label(&(index + 1).to_string()))
+        };
+        let mut commands: Vec<Command<Action>> = PAGES
+            .iter()
+            .map(|(tab, icon, title, keywords)| {
+                Command::new(
+                    format!("page:{}", tab.key()),
+                    *title,
+                    "Pages",
+                    *icon,
+                    Action::Go(*tab),
+                )
+                .keywords(*keywords)
+                .shortcut(page_shortcut(*tab))
+            })
+            .collect();
+
+        let actions = "Actions";
+        commands.push(
+            Command::new(
+                "action:add-files",
+                "Add files…",
+                actions,
+                Icon::Add,
+                Action::AddFiles,
+            )
+            .keywords("open import choose browse")
+            .hue(theme::accent())
+            .shortcut(Some(theme::shortcut_label("O"))),
+        );
+        commands.push(
+            Command::new(
+                "action:add-folder",
+                "Add a folder…",
+                actions,
+                Icon::Folder,
+                Action::AddFolder,
+            )
+            .keywords("open import directory")
+            .hue(theme::accent()),
+        );
+        if self.convert_tab.can_start() {
+            commands.push(
+                Command::new(
+                    "action:start",
+                    self.convert_tab.start_label(),
+                    actions,
+                    Icon::Play,
+                    Action::StartConversion,
+                )
+                .keywords("start run go begin")
+                .hue(theme::accent())
+                .shortcut(Some(theme::shortcut_label("\u{21B5}"))),
+            );
+        }
+        commands.push(
+            Command::new(
+                "action:agent",
+                "Open Video Agent window",
+                actions,
+                Icon::Sparkle,
+                Action::OpenAgent,
+            )
+            .keywords("ai editor launch")
+            .hue(theme::accent()),
+        );
+        commands.push(
+            Command::new(
+                "action:engines",
+                "Check engines again",
+                actions,
+                Icon::Settings,
+                Action::CheckEngines,
+            )
+            .keywords("ffmpeg imagemagick dependencies install tools")
+            .hue(theme::accent()),
+        );
+        for (appearance, icon, title) in [
+            (theme::Appearance::Light, Icon::Sun, "Use light appearance"),
+            (theme::Appearance::Dark, Icon::Moon, "Use dark appearance"),
+            (
+                theme::Appearance::System,
+                Icon::Contrast,
+                "Match system appearance",
+            ),
+        ] {
+            if appearance != theme::appearance() {
+                commands.push(
+                    Command::new(
+                        format!("appearance:{}", appearance.label().to_lowercase()),
+                        title,
+                        actions,
+                        icon,
+                        Action::Appearance(appearance),
+                    )
+                    .keywords("theme mode colour color night")
+                    .hue(theme::accent()),
+                );
+            }
+        }
+        for (key, title, url) in [
+            (
+                "link:docs",
+                "Open documentation",
+                "https://github.com/Alaneel/video-toolkit/tree/master/docs",
+            ),
+            (
+                "link:source",
+                "View source on GitHub",
+                "https://github.com/Alaneel/video-toolkit",
+            ),
+        ] {
+            commands.push(
+                Command::new(key, title, actions, Icon::External, Action::Link(url))
+                    .keywords("help guide repository")
+                    .hue(theme::accent()),
+            );
+        }
+
+        for format in TargetFormat::all() {
+            let name = format.to_string().to_uppercase();
+            let (icon, hue, keywords) = if format.is_audio() {
+                (Icon::Audio, theme::hue_audio(), "audio sound music extract")
+            } else if format.is_image() {
+                (Icon::Image, theme::hue_image(), "image photo picture")
+            } else {
+                (Icon::Video, theme::hue_video(), "video movie clip")
+            };
+            commands.push(
+                Command::new(
+                    format!("format:{}", format.extension()),
+                    format!("Convert to {name}"),
+                    "Convert to",
+                    icon,
+                    Action::Format(*format),
+                )
+                .keywords(keywords)
+                .hue(hue),
+            );
+        }
+
+        for tool in file_workflows::tools() {
+            let studio = crate::tabs::workflow_tab::studio_for(tool.kind);
+            commands.push(
+                Command::new(
+                    format!("tool:{:?}", tool.kind).to_lowercase(),
+                    tool.title,
+                    "File tools",
+                    studio.icon(),
+                    Action::Tool(tool.kind),
+                )
+                .keywords(tool.category)
+                .detail(tool.description)
+                .hue(studio.color()),
+            );
+        }
+
+        for tool in &EDITOR_TOOLS {
+            commands.push(
+                Command::new(
+                    format!("editor:{}", tool.tab.key()),
+                    tool.title,
+                    "Editors",
+                    tool.icon,
+                    Action::Go(tool.tab),
+                )
+                .detail(tool.description)
+                .hue((tool.hue)()),
+            );
+        }
+        commands
+    }
+
+    fn run(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Go(tab) => self.active_tab = tab,
+            Action::Tool(kind) => {
+                if self.busy() {
+                    toast::warning(ctx, "Finish or cancel the running task first.");
+                    return;
+                }
+                self.workflow_tab.open(kind, Vec::new());
+                self.active_tab = Tab::Workflows;
+            }
+            Action::Format(format) => {
+                self.convert_tab.set_format(format);
+                self.active_tab = Tab::Convert;
+                toast::info(
+                    ctx,
+                    format!(
+                        "New conversions will make {} files.",
+                        format.to_string().to_uppercase()
+                    ),
+                );
+            }
+            Action::AddFiles | Action::AddFolder => {
+                if self.busy() {
+                    toast::warning(
+                        ctx,
+                        "Finish or cancel the running task before adding files.",
+                    );
+                    return;
+                }
+                self.active_tab = Tab::Convert;
+                if matches!(action, Action::AddFiles) {
+                    self.convert_tab.pick_files();
+                } else {
+                    self.convert_tab.pick_folder();
+                }
+            }
+            Action::StartConversion => {
+                self.active_tab = Tab::Convert;
+                self.convert_tab.start(ctx.clone());
+            }
+            Action::Appearance(appearance) => self.set_appearance(ctx, appearance),
+            Action::OpenAgent => self.open_agent(ctx),
+            Action::CheckEngines => self.check_engines(ctx),
+            Action::Link(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+        }
+    }
+
+    fn set_appearance(&mut self, ctx: &egui::Context, appearance: theme::Appearance) {
+        if let Err(error) = theme::set_appearance(appearance) {
+            toast::error(ctx, format!("Appearance applied but not saved: {error}"));
+        }
+        theme::sync(ctx, self.system_theme);
+    }
+
+    fn open_agent(&mut self, ctx: &egui::Context) {
+        let result = std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).arg("agent").spawn());
+        match result {
+            Ok(_) => {
+                *self.status.lock().unwrap() = "Video Agent opened in a separate window".into();
+                toast::info(ctx, "Video Agent is opening in its own window.");
+            }
+            Err(error) => toast::error(ctx, format!("Cannot open Video Agent: {error}")),
+        }
+    }
+
+    fn check_engines(&mut self, ctx: &egui::Context) {
+        let engines: Vec<_> = file_conversion::dependencies()
+            .into_iter()
+            .chain(file_workflows::dependencies())
+            .collect();
+        self.ffmpeg_available = engines
+            .iter()
+            .any(|tool| tool.name == "FFmpeg" && tool.available);
+        let missing: Vec<&str> = engines
+            .iter()
+            .filter(|tool| !tool.available)
+            .map(|tool| tool.name.as_str())
+            .collect();
+        *self.status.lock().unwrap() = "Conversion tools checked".into();
+        if missing.is_empty() {
+            toast::success(ctx, "All engines are installed and ready.");
+        } else {
+            toast::warning(ctx, format!("Not installed: {}", missing.join(", ")));
+        }
+    }
+
+    /// The sidebar's search field, which opens the command palette.
+    fn search_button(&mut self, ui: &mut egui::Ui) {
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, "Search or jump to")
+        });
+        let painter = ui.painter();
+        let hovered = response.hovered();
+        painter.rect(
+            rect,
+            theme::RADIUS,
+            theme::surface(),
+            Stroke::new(
+                1.0_f32,
+                if hovered {
+                    theme::line_strong()
+                } else {
+                    theme::line()
+                },
+            ),
+        );
+        theme::paint_icon(
+            painter,
+            egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 18.0, rect.center().y),
+                vec2(14.0, 14.0),
+            ),
+            Icon::Search,
+            theme::muted(),
+        );
+        painter.text(
+            egui::pos2(rect.left() + 34.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Search…",
+            egui::FontId::proportional(13.0),
+            theme::muted(),
+        );
+        let key = theme::shortcut_label("K");
+        let size = theme::key_cap_size(painter, &key);
+        let cap = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - 8.0 - size.x, rect.center().y - size.y / 2.0),
+            size,
+        );
+        theme::paint_key_cap(painter, cap, &key);
+        let response = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Search pages, formats, tools and actions");
+        if response.clicked() {
+            self.palette.open("");
+        }
     }
 
     /// Full-window hint while files are dragged over the app.
@@ -417,7 +840,9 @@ impl VideoToolKitApp {
                 );
             });
         });
-        ui.add_space(22.0);
+        ui.add_space(16.0);
+        self.search_button(ui);
+        ui.add_space(18.0);
 
         let groups: [(&str, &[NavEntry]); 2] = [
             (
@@ -448,14 +873,14 @@ impl VideoToolKitApp {
                 let selected = if matches!(tab, Tab::Editors) {
                     self.editors_active()
                 } else {
-                    self.active_tab.same(tab)
+                    self.active_tab == *tab
                 };
                 let shortcut = PAGE_SHORTCUTS
                     .iter()
-                    .position(|page| page.same(tab))
+                    .position(|page| page == tab)
                     .map(|index| theme::shortcut_label(&(index + 1).to_string()));
                 if nav_item(ui, *symbol, label, selected, shortcut.as_deref()) {
-                    self.active_tab = tab.copy();
+                    self.active_tab = *tab;
                 }
             }
             ui.add_space(18.0);
@@ -524,7 +949,7 @@ impl VideoToolKitApp {
             ui.columns(columns, |cols| {
                 for (col, tool) in cols.iter_mut().zip(row) {
                     if tool_card(col, tool.icon, (tool.hue)(), tool.title, tool.description) {
-                        chosen = Some(tool.tab.copy());
+                        chosen = Some(tool.tab);
                     }
                 }
             });
@@ -584,12 +1009,7 @@ impl VideoToolKitApp {
                         .unwrap_or(0);
                     let labels = theme::Appearance::ALL.map(theme::Appearance::label);
                     if let Some(picked) = theme::segmented(ui, index, &labels) {
-                        let appearance = theme::Appearance::ALL[picked];
-                        if let Err(error) = theme::set_appearance(appearance) {
-                            *self.status.lock().unwrap() =
-                                format!("Appearance applied but not saved: {error}");
-                        }
-                        theme::sync(ui.ctx(), self.system_theme);
+                        self.set_appearance(ui.ctx(), theme::Appearance::ALL[picked]);
                     }
                 },
             );
@@ -671,18 +1091,14 @@ impl VideoToolKitApp {
                                     .clicked()
                                 {
                                     ui.output_mut(|output| output.copied_text = command.into());
-                                    *self.status.lock().unwrap() =
-                                        format!("Copied: {command}");
+                                    toast::success(ui.ctx(), format!("Copied “{command}”"));
                                 }
                             });
                         }
                     }
                     ui.add_space(6.0);
                     if ui.add(theme::secondary_button("Check again")).clicked() {
-                        self.ffmpeg_available = file_conversion::dependencies()
-                            .iter()
-                            .any(|tool| tool.name == "FFmpeg" && tool.available);
-                        *self.status.lock().unwrap() = "Conversion tools checked".into();
+                        self.check_engines(ui.ctx());
                     }
                 },
             );
@@ -781,13 +1197,7 @@ impl VideoToolKitApp {
                         .add(theme::primary_button("Open Video Agent").min_size(vec2(180.0, 40.0)))
                         .clicked()
                     {
-                        let result = std::env::current_exe().and_then(|exe| {
-                            std::process::Command::new(exe).arg("agent").spawn()
-                        });
-                        *self.status.lock().unwrap() = match result {
-                            Ok(_) => "Video Agent opened in a separate window".into(),
-                            Err(error) => format!("Cannot open Video Agent: {error}"),
-                        };
+                        self.open_agent(ui.ctx());
                     }
                     ui.label(RichText::new("Opens in its own window").size(12.5).color(theme::muted()));
                 });
@@ -932,12 +1342,16 @@ impl eframe::App for VideoToolKitApp {
         self.convert_tab.poll(ctx);
         self.workflow_tab.poll(ctx);
         if let Some(capture) = &mut self.capture {
-            capture.update(ctx);
-            if crate::capture::Capture::auto_start() && !self.auto_started && capture.frames() > 30
-            {
+            // Documentation shots wait for thumbnails; a still of an
+            // auto-started queue also waits for it to finish.
+            let previews_ready = !self.convert_tab.previews_pending();
+            let auto_start = crate::capture::Capture::auto_start();
+            if auto_start && !self.auto_started && previews_ready && ctx.frame_nr() > 40 {
                 self.auto_started = true;
                 self.convert_tab.start(ctx.clone());
             }
+            let finished = !auto_start || (self.auto_started && !self.convert_tab.is_running());
+            capture.update_when(ctx, previews_ready && (capture.is_recording() || finished));
         }
         self.handle_shortcuts(ctx);
         // Pages read drops while they draw; remember who was on screen so a
@@ -945,7 +1359,7 @@ impl eframe::App for VideoToolKitApp {
         let page_handles_drops = matches!(self.active_tab, Tab::Convert | Tab::Workflows);
         egui::SidePanel::left("navigation")
             .resizable(false)
-            .exact_width(232.0)
+            .exact_width(SIDEBAR_WIDTH)
             .show_separator_line(false)
             .frame(
                 egui::Frame::none()
@@ -954,7 +1368,7 @@ impl eframe::App for VideoToolKitApp {
                     .stroke(Stroke::new(1.0_f32, theme::line())),
             )
             .show(ctx, |ui| self.sidebar(ui));
-        egui::TopBottomPanel::bottom("status")
+        self.status_bar_height = egui::TopBottomPanel::bottom("status")
             .show_separator_line(false)
             .frame(
                 egui::Frame::none()
@@ -962,7 +1376,10 @@ impl eframe::App for VideoToolKitApp {
                     .stroke(Stroke::new(1.0_f32, theme::line()))
                     .inner_margin(egui::Margin::symmetric(20.0, 7.0)),
             )
-            .show(ctx, |ui| self.status_bar(ui));
+            .show(ctx, |ui| self.status_bar(ui))
+            .response
+            .rect
+            .height();
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(theme::surface()))
             .show(ctx, |ui| match self.active_tab {
@@ -982,13 +1399,41 @@ impl eframe::App for VideoToolKitApp {
             match self.batch_tab.apply_profile(&profile) {
                 Ok(()) => {
                     self.active_tab = Tab::Batch;
-                    *self.status.lock().unwrap() =
-                        format!("Profile '{}' loaded. Add files to begin.", profile.name);
+                    let message = format!("Profile “{}” loaded. Add files to begin.", profile.name);
+                    *self.status.lock().unwrap() = message.clone();
+                    toast::success(ctx, message);
                 }
-                Err(error) => {
-                    *self.status.lock().unwrap() = format!("Cannot load profile: {error}")
-                }
+                Err(error) => toast::error(ctx, format!("Cannot load profile: {error}")),
             }
+        }
+        if self.palette.is_open() {
+            let commands = self.commands();
+            if let Some(action) = self.palette.show(ctx, &commands) {
+                self.run(ctx, action);
+            }
+        }
+        self.update_title(ctx);
+        toast::show(ctx, SIDEBAR_WIDTH, self.status_bar_height);
+    }
+}
+
+impl VideoToolKitApp {
+    /// Show conversion progress in the window title (and so in the Dock,
+    /// Mission Control and the taskbar), like HandBrake does.
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let title = match self.convert_tab.progress() {
+            Some((finished, total, fraction)) => format!(
+                "{:.0}% · Converting {} of {} — {APP_TITLE}",
+                fraction * 100.0,
+                (finished + 1).min(total),
+                total
+            ),
+            None if self.workflow_tab.is_running() => format!("Working… — {APP_TITLE}"),
+            None => APP_TITLE.to_string(),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
         }
     }
 }
@@ -1044,11 +1489,13 @@ fn nav_item(
         },
     );
     if let (Some(shortcut), true) = (shortcut, response.hovered()) {
-        painter.text(
-            egui::pos2(rect.right() - 10.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
+        let font = theme::semibold(11.0);
+        let width = theme::keys_width(painter, shortcut, font.clone());
+        theme::paint_keys(
+            painter,
+            egui::pos2(rect.right() - 10.0 - width, rect.center().y),
             shortcut,
-            theme::semibold(11.0),
+            font,
             theme::faint(),
         );
     }
@@ -1150,8 +1597,8 @@ mod tests {
         for (index, page) in PAGE_SHORTCUTS.iter().enumerate() {
             assert!(PAGE_SHORTCUTS[..index]
                 .iter()
-                .all(|earlier| !earlier.same(page)));
+                .all(|earlier| earlier != page));
         }
-        assert!(PAGE_SHORTCUTS[0].same(&Tab::Convert));
+        assert_eq!(PAGE_SHORTCUTS[0], Tab::Convert);
     }
 }

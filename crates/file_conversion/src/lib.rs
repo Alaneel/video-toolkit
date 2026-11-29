@@ -560,6 +560,14 @@ struct Stream {
     duration: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+    #[serde(default)]
+    disposition: Disposition,
+}
+#[derive(Deserialize, Default)]
+struct Disposition {
+    /// Embedded cover art (for example in an MP3) rather than footage.
+    #[serde(default)]
+    attached_pic: u8,
 }
 #[derive(Deserialize)]
 struct ProbeFormat {
@@ -632,6 +640,191 @@ fn has_encoder(ffmpeg: &Path, name: &str, cancel: &CancelToken) -> bool {
                 .any(|line| line.split_whitespace().nth(1) == Some(name))
         })
         .unwrap_or(false)
+}
+
+// ── Previews ────────────────────────────────────────────────────────────────
+
+/// Facts the desktop shows beside a selected file.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MediaSummary {
+    /// Seconds, for audio and video.
+    pub duration: Option<f64>,
+    /// Picture size in pixels, for video and images.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// A file-list preview: facts plus a small JPEG thumbnail.
+#[derive(Debug, Clone, Default)]
+pub struct MediaPreview {
+    pub summary: MediaSummary,
+    /// `width`×`height` JPEG, centre-cropped. `None` for audio without cover
+    /// art, or when no frame could be decoded.
+    pub thumbnail: Option<Vec<u8>>,
+}
+
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Inspect a local media or image file for the file list. Inputs get the same
+/// restrictions as conversion: regular local files, whitelisted demuxers and
+/// protocols, sandboxed ImageMagick coders. Nothing is written beside the input.
+pub fn preview(
+    input: &Path,
+    width: u32,
+    height: u32,
+    cancel: &CancelToken,
+) -> Result<MediaPreview> {
+    let input = local_input(input)?;
+    if image_coder(&input).is_some() {
+        return image_preview(&required_tool("magick")?, &input, width, height, cancel);
+    }
+    validate_media_extension(&input)?;
+    let probe = probe(&required_tool("ffprobe")?, &input, cancel)?;
+    let video = |cover: bool| {
+        probe.streams.iter().find(|stream| {
+            stream.codec_type.as_deref() == Some("video")
+                && (stream.disposition.attached_pic == 1) == cover
+        })
+    };
+    let footage = video(false);
+    let summary = MediaSummary {
+        duration: probe.duration(),
+        width: footage.and_then(|stream| stream.width),
+        height: footage.and_then(|stream| stream.height),
+    };
+    let thumbnail = if footage.is_some() || video(true).is_some() {
+        let ffmpeg = required_tool("ffmpeg")?;
+        // A tenth of the way in skips fades from black; cover art has one frame.
+        let at = match (footage, summary.duration) {
+            (Some(_), Some(duration)) => (duration * 0.1).min(5.0),
+            _ => 0.0,
+        };
+        video_frame(&ffmpeg, &input, at, width, height, cancel)
+            .or_else(|error| {
+                if at > 0.0 {
+                    video_frame(&ffmpeg, &input, 0.0, width, height, cancel)
+                } else {
+                    Err(error)
+                }
+            })
+            .ok()
+    } else {
+        None
+    };
+    Ok(MediaPreview { summary, thumbnail })
+}
+
+fn video_frame(
+    ffmpeg: &Path,
+    input: &Path,
+    at: f64,
+    width: u32,
+    height: u32,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>> {
+    let mut command = Command::new(ffmpeg);
+    command.args(["-nostdin", "-hide_banner", "-v", "error"]);
+    if at > 0.0 {
+        command.arg("-ss").arg(format!("{at:.3}"));
+    }
+    restricted_input(&mut command, input);
+    command
+        .args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+        ])
+        .arg(format!(
+            "scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+        ))
+        .args(["-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", "-"]);
+    jpeg(run_process(command, cancel, PREVIEW_TIMEOUT, |_| {})?.stdout)
+}
+
+fn image_preview(
+    magick: &Path,
+    input: &Path,
+    width: u32,
+    height: u32,
+    cancel: &CancelToken,
+) -> Result<MediaPreview> {
+    let coder = image_coder(input).context("Unsupported raster input")?;
+    let sandbox = tempfile::Builder::new()
+        .prefix("video-toolkit-preview-")
+        .tempdir()?;
+    fs::write(sandbox.path().join("policy.xml"), IMAGE_POLICY)?;
+    let source = sandbox.path().join("source.raster");
+    fs::copy(input, &source).context("Cannot stage the local image")?;
+    let mut identify = image_command(magick, sandbox.path());
+    identify
+        .args(["identify", "-ping", "-format", "%w %h %[orientation]"])
+        .arg(coder_path(coder, &source, true));
+    let (image_width, image_height) = run_process(identify, cancel, PREVIEW_TIMEOUT, |_| {})
+        .ok()
+        .and_then(|output| image_size(&String::from_utf8_lossy(&output.stdout)))
+        .unzip();
+    let mut thumbnail = image_command(magick, sandbox.path());
+    thumbnail
+        .arg(coder_path(coder, &source, true))
+        .args(["-auto-orient", "-strip", "-thumbnail"])
+        .arg(format!("{width}x{height}^"))
+        .args(["-gravity", "center", "-extent"])
+        .arg(format!("{width}x{height}"))
+        .args([
+            "-background",
+            "white",
+            "-alpha",
+            "remove",
+            "-alpha",
+            "off",
+            "-quality",
+            "82",
+            "JPEG:-",
+        ]);
+    let thumbnail = run_process(thumbnail, cancel, PREVIEW_TIMEOUT, |_| {})
+        .and_then(|output| jpeg(output.stdout))
+        .ok();
+    Ok(MediaPreview {
+        summary: MediaSummary {
+            duration: None,
+            width: image_width,
+            height: image_height,
+        },
+        thumbnail,
+    })
+}
+
+/// `identify` output `"W H orientation"`, as displayed: EXIF rotations by a
+/// quarter turn swap the stored width and height.
+fn image_size(identify: &str) -> Option<(u32, u32)> {
+    let mut fields = identify.split_whitespace();
+    let width: u32 = fields.next()?.parse().ok()?;
+    let height: u32 = fields.next()?.parse().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let quarter_turn = matches!(
+        fields.next(),
+        Some("LeftTop" | "RightTop" | "RightBottom" | "LeftBottom")
+    );
+    Some(if quarter_turn {
+        (height, width)
+    } else {
+        (width, height)
+    })
+}
+
+fn jpeg(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Ok(bytes)
+    } else {
+        bail!("No preview frame was produced")
+    }
 }
 
 fn convert_media(
@@ -1496,6 +1689,35 @@ mod tests {
         }
         assert_eq!("JPEG".parse::<TargetFormat>().unwrap(), TargetFormat::Jpg);
         assert!("pdf".parse::<TargetFormat>().is_err());
+    }
+
+    #[test]
+    fn image_sizes_follow_exif_rotation_and_reject_nonsense() {
+        assert_eq!(image_size("4032 3024 TopLeft"), Some((4032, 3024)));
+        assert_eq!(image_size("4032 3024 RightTop"), Some((3024, 4032)));
+        assert_eq!(image_size("800 600 Undefined"), Some((800, 600)));
+        assert_eq!(image_size("800 600"), Some((800, 600)));
+        assert_eq!(image_size("0 600 TopLeft"), None);
+        assert_eq!(image_size("wide tall"), None);
+        assert_eq!(image_size(""), None);
+    }
+
+    #[test]
+    fn previews_accept_only_real_jpeg_bytes() {
+        assert!(jpeg(vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00]).is_ok());
+        assert!(jpeg(Vec::new()).is_err());
+        assert!(jpeg(b"\x89PNG\r\n".to_vec()).is_err());
+    }
+
+    #[test]
+    fn previews_reject_missing_and_playlist_inputs_before_running_tools() {
+        let directory = tempfile::tempdir().unwrap();
+        let cancel = CancelToken::default();
+        assert!(preview(&directory.path().join("missing.mp4"), 112, 80, &cancel).is_err());
+        let playlist = directory.path().join("list.m3u8");
+        fs::write(&playlist, b"#EXTM3U\nhttp://example.invalid/a.ts\n").unwrap();
+        let error = preview(&playlist, 112, 80, &cancel).unwrap_err();
+        assert!(error.to_string().contains("Unsupported"), "{error:#}");
     }
 
     #[test]

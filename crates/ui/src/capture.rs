@@ -3,7 +3,8 @@
 //! `VTK_SCREENSHOT=out.png VTK_PAGE=editors video-toolkit` renders the page,
 //! saves one frame and exits. A path containing `%03d` records a sequence
 //! instead (`VTK_FPS`, default 12; `VTK_SECONDS`, default 6). Nothing here
-//! runs unless `VTK_SCREENSHOT` is set.
+//! runs unless `VTK_SCREENSHOT` is set; the other `VTK_*` variables are
+//! ignored without it.
 use eframe::egui;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -23,6 +24,9 @@ struct Recording {
     last_request: Option<Instant>,
     pending: bool,
     saved: u32,
+    /// Background encoders, joined before the window closes so the last
+    /// frames are complete.
+    saving: Vec<std::thread::JoinHandle<()>>,
 }
 
 fn env_when_capturing(name: &str) -> Option<String> {
@@ -47,6 +51,7 @@ impl Capture {
                 last_request: None,
                 pending: false,
                 saved: 0,
+                saving: Vec::new(),
             }
         });
         Some(Self {
@@ -75,10 +80,15 @@ impl Capture {
             .unwrap_or(0)
     }
 
-    /// `VTK_AUTOSTART=1`: start the Convert queue shortly after launch, so a
-    /// recording shows real progress.
+    /// `VTK_AUTOSTART=1`: start the Convert queue once thumbnails are in, so a
+    /// recording shows real progress and a still shows the finished queue.
     pub fn auto_start() -> bool {
         env_when_capturing("VTK_AUTOSTART").is_some()
+    }
+
+    /// `VTK_PALETTE=mp3`: open the command palette with this query.
+    pub fn palette_query() -> Option<String> {
+        env_when_capturing("VTK_PALETTE")
     }
 
     /// The page named by `VTK_PAGE`, lower-case.
@@ -86,9 +96,9 @@ impl Capture {
         std::env::var("VTK_PAGE").ok().map(|p| p.to_lowercase())
     }
 
-    /// Frames rendered since the page reported ready.
-    pub fn frames(&self) -> u32 {
-        self.frames
+    /// Whether this run records a `%03d` frame sequence.
+    pub fn is_recording(&self) -> bool {
+        self.recording.is_some()
     }
 
     pub fn update(&mut self, ctx: &egui::Context) {
@@ -116,7 +126,9 @@ impl Capture {
                     .to_string_lossy()
                     .replace("%03d", &format!("{:03}", recording.saved));
                 // Encode off the UI thread so the recording keeps its pace.
-                std::thread::spawn(move || save(&image, &PathBuf::from(path)));
+                recording.saving.push(std::thread::spawn(move || {
+                    save(&image, &PathBuf::from(path))
+                }));
             }
             // Let fonts and layout settle before the first frame.
             if self.frames < 20 {
@@ -126,6 +138,9 @@ impl Capture {
             let started = *recording.started.get_or_insert(now);
             if now.duration_since(started) >= recording.length {
                 if !recording.pending {
+                    for encoder in recording.saving.drain(..) {
+                        let _ = encoder.join();
+                    }
                     eprintln!("recorded {} frames", recording.saved);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }

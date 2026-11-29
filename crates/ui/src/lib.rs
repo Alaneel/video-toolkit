@@ -1,8 +1,12 @@
 pub mod agent_app;
 pub mod app;
 pub mod capture;
+pub mod os;
+pub mod palette;
+pub mod preview;
 pub mod tabs;
 pub mod theme;
+pub mod toast;
 
 pub use agent_app::VideoAgentApp;
 pub use app::VideoToolKitApp;

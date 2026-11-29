@@ -5,7 +5,7 @@
 use eframe::egui::{self, RichText};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Child;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use video_agent::{
@@ -1543,25 +1543,32 @@ impl VideoAgentApp {
                     .color(theme::muted()),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("Play finished video").clicked() {
-                        if let Err(error) = open_native(&export.path) {
-                            self.error = Some(error);
+                    if ui
+                        .add(theme::primary_button("Play finished video"))
+                        .clicked()
+                    {
+                        if let Err(error) = crate::os::open(&export.path) {
+                            self.error = Some(format!("Could not open the video: {error}"));
                         }
                     }
-                    if ui.button("Open output folder").clicked() {
-                        if let Some(parent) = export.path.parent() {
-                            if let Err(error) = open_native(parent) {
-                                self.error = Some(error);
-                            }
+                    if ui
+                        .add(theme::secondary_button(crate::os::reveal_label()))
+                        .clicked()
+                    {
+                        if let Err(error) = crate::os::reveal(&export.path) {
+                            self.error = Some(format!("Could not open the folder: {error}"));
                         }
                     }
-                    if ui.button("Review edit plan").clicked() {
+                    if ui
+                        .add(theme::secondary_button("Review edit plan"))
+                        .clicked()
+                    {
                         self.page = Page::Edit;
                     }
                     if ui
                         .add_enabled(
                             self.can_run_task(),
-                            egui::Button::new("Re-check saved output"),
+                            theme::secondary_button("Re-check saved output"),
                         )
                         .clicked()
                     {
@@ -2093,20 +2100,6 @@ fn status_label(status: TaskStatus) -> &'static str {
         TaskStatus::Failed => "Failed · inspect error and resume",
         TaskStatus::Stale => "Stale source · cannot export",
     }
-}
-
-fn open_native(path: &Path) -> std::result::Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let mut command = Command::new("open");
-    #[cfg(target_os = "windows")]
-    let mut command = Command::new("explorer");
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let mut command = Command::new("xdg-open");
-    command
-        .arg(path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Could not open media/folder: {error}"))
 }
 
 #[cfg(test)]

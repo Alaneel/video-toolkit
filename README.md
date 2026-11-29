@@ -19,47 +19,47 @@
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/convert-dark.png">
-  <img src="assets/readme/convert-light.png" alt="The Convert page after converting three videos: each one verified in the queue, with Show in folder and Copy path" width="100%">
+  <img src="assets/readme/convert-light.png" alt="The Convert page after converting three videos to MP4: thumbnails with resolution and duration, every job verified in the queue with its size change (43.3 MB to 2.2 MB in total), and a notification offering Show in Finder" width="100%">
 </picture>
 </p>
 
-One native Rust app, one CLI and one MCP server, sharing the same typed workflow cores. Everything runs on your machine: no account, no upload, and every output is verified before it is marked ready. The desktop follows your system's light or dark appearance.
+One native Rust app, one CLI and one MCP server, sharing the same typed workflow cores. Everything runs on your machine: no account, no upload, and every output is verified before it is marked ready. In the desktop, a <kbd>⌘K</kbd> command palette reaches every page, format and tool; the queue shows thumbnails, time left and how much each file grew or shrank; and the window follows your system's light or dark appearance.
 
 ## Features
 
 | | | |
 | --- | --- | --- |
-| **🎞️ Media conversion**<br>13 video, audio and image targets, HEIC/HEIF input, folder import and a verified, cancellable queue. | **📄 PDF tools**<br>Merge, split, compress, rotate, watermark, metadata, images and text — 9 operations. | **💬 Subtitles**<br>8 timed formats with shifting, FPS conversion and tag cleanup. |
+| **🎞️ Media conversion**<br>13 video, audio and image targets, HEIC/HEIF input, thumbnails with resolution and duration, folder import and a verified, cancellable queue. | **📄 PDF tools**<br>Merge, split, compress, rotate, watermark, metadata, images and text — 9 operations. | **💬 Subtitles**<br>8 timed formats with shifting, FPS conversion and tag cleanup. |
 | **📝 Documents**<br>Text, Markdown, HTML, Word, RTF, ODT, EPUB and PDF in; 6 targets out. | **⬇️ Downloads**<br>Direct files via curl, media links via yt-dlp — only when you ask. | **✂️ Editors**<br>Clip ranges, make GIFs, transparent GIF backgrounds, split and merge. |
 | **🤖 Video Agent**<br>Model-proposed rough cuts with human review and exact-plan approval. | **🧰 Automation**<br>Batches, reusable profiles, local plugins, a JSON CLI and an MCP server. | **🛡️ Safe by default**<br>Originals untouched, outputs decoded and checked, nothing overwritten. |
 
 <p align="center">
-  <img src="assets/readme/tour.gif" alt="A short tour: three videos convert and verify in the queue, then the same view in dark mode, the Video Agent's sampled evidence frames, and the Editors page" width="100%">
-  <br><sub>A real conversion, recorded from the app. The GIF itself was made with Video Toolkit's own <code>gif-converter</code>.</sub>
+  <img src="assets/readme/tour.gif" alt="A short tour: the command palette finds Convert to MP4, three videos convert and verify in the queue with time left and size savings, then the same view in dark mode and the Video Agent's sampled evidence frames" width="100%">
+  <br><sub>A real conversion, recorded from the app; the GIF itself was made with Video Toolkit's own <code>gif-converter</code>. Footage in the screenshots and tour: Big Buck Bunny, (c) copyright 2008, Blender Foundation / www.bigbuckbunny.org, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>; trimmed and re-encoded.</sub>
 </p>
 
 <table>
   <tr>
     <td width="50%">
 <picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/palette-dark.png">
+  <img src="assets/readme/palette-light.png" alt="The command palette searching for image: matching file tools and output formats with the matched letters highlighted">
+</picture>
+<br><sub><b>Command palette</b> — <kbd>⌘K</kbd> to any page, format, tool or action.</sub></td>
+    <td width="50%">
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/tools-dark.png">
   <img src="assets/readme/tools-light.png" alt="File tools: the PDF studio with tool picker, drop zone, options and output">
 </picture>
 <br><sub><b>File tools</b> — PDF, subtitle, document and download studios with a shared queue.</sub></td>
+  </tr>
+  <tr>
     <td width="50%">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/editors-dark.png">
   <img src="assets/readme/editors-light.png" alt="Editors gallery with media and document tool cards">
 </picture>
 <br><sub><b>Editors</b> — focused tools for cutting, looping and combining media.</sub></td>
-  </tr>
-  <tr>
-    <td width="50%">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/clipper-dark.png">
-  <img src="assets/readme/clipper-light.png" alt="Clip video form with source, time ranges and output sections">
-</picture>
-<br><sub><b>Clip video</b> — precise time ranges, format and codec options.</sub></td>
     <td width="50%">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/agent-review-dark.png">
@@ -83,7 +83,23 @@ cargo build --locked --release
 
 Document → PDF also needs LibreOffice (on `PATH` or via `VIDEO_TOOLKIT_SOFFICE`).
 
-In the desktop, drop files anywhere, press <kbd>⌘K</kbd> to search tools, <kbd>⌘O</kbd> to add files and <kbd>⌘1</kbd>–<kbd>⌘7</kbd> to switch pages (<kbd>Ctrl</kbd> on Windows and Linux). Appearance can be set to System, Light or Dark in Settings.
+In the desktop, drop files anywhere, or press <kbd>⌘K</kbd> to jump to any page, format, tool or action. Appearance can be set to System, Light or Dark in Settings.
+
+<details>
+<summary><b>Keyboard shortcuts</b></summary>
+
+| Action | macOS | Windows and Linux |
+| --- | --- | --- |
+| Command palette: pages, formats, file tools, editors and actions | <kbd>⌘K</kbd> | <kbd>Ctrl</kbd>+<kbd>K</kbd> |
+| Search the Convert tools | <kbd>/</kbd> | <kbd>/</kbd> |
+| Add files | <kbd>⌘O</kbd> | <kbd>Ctrl</kbd>+<kbd>O</kbd> |
+| Start converting (Convert page) | <kbd>⌘↵</kbd> | <kbd>Ctrl</kbd>+<kbd>Enter</kbd> |
+| Convert, File tools, Editors, Video Agent, Batches, Profiles, Plugins | <kbd>⌘1</kbd>–<kbd>⌘7</kbd> | <kbd>Ctrl</kbd>+<kbd>1</kbd>–<kbd>7</kbd> |
+| In the palette: move, open, close | <kbd>↑</kbd> <kbd>↓</kbd> or <kbd>Tab</kbd>, <kbd>↵</kbd>, <kbd>esc</kbd> | same |
+
+The palette matches words in any order ("pdf merge" finds Merge PDFs) and lists recent commands first. On Windows and Linux <kbd>Ctrl</kbd>+<kbd>K</kbd> waits until no text field is focused, where it edits text.
+
+</details>
 
 <details>
 <summary><b>CLI and MCP examples</b></summary>
@@ -114,6 +130,44 @@ Document conversion preserves semantic text, headings, tables and supported loca
 </details>
 
 [Media conversion and MCP](docs/file-conversion.md) · [PDF/document workflows](docs/file-workflows.md) · [Subtitle workflows](docs/subtitle-workflows.md) · [URL downloads](docs/url-downloads.md) · [Architecture](docs/file-toolkit-architecture.md) · [Feature comparison](docs/feature-comparison.md)
+
+## How the pieces fit
+
+One binary serves three surfaces from the same typed cores, and every engine runs locally. The Video Agent is the only part that can reach a network service, and only with per-task consent.
+
+```mermaid
+flowchart LR
+  subgraph surfaces [One binary]
+    direction TB
+    GUI["Desktop app<br/>egui"]
+    CLI["CLI<br/>JSON output"]
+    MCP["MCP server<br/>root-scoped"]
+  end
+  subgraph cores [Typed workflow cores]
+    direction TB
+    FC["file_conversion<br/>media, images, previews"]
+    FW["file_workflows<br/>PDF, subtitles, documents, downloads"]
+    ED["clipper, gif_converter,<br/>splitter, merger"]
+    AU["batch_processing,<br/>profile_system, plugin_system"]
+    VA["video_agent<br/>observe, plan, review, export"]
+  end
+  subgraph engines [Local engines]
+    direction TB
+    FF["FFmpeg / ffprobe"]
+    IM["ImageMagick 7"]
+    PY["Python runtime, Ghostscript,<br/>Pandoc, LibreOffice, yt-dlp, curl"]
+  end
+  GUI --> FC & FW & ED & AU & VA
+  CLI --> FC & FW & ED & AU & VA
+  MCP --> FC & FW
+  FW --> FC
+  FC --> FF & IM
+  FW --> PY
+  ED & AU & VA --> FF
+  VA -. "consented JPEG samples" .-> API["OpenAI Responses (opt-in)"]
+```
+
+[File toolkit architecture](docs/file-toolkit-architecture.md) · [Crate layout](#architecture) · [Agent design](docs/video-agent.md)
 
 ## Video Agent
 
@@ -250,6 +304,8 @@ The existing desktop app and CLI remain available: clip recordings, replace audi
 
 ![Video Toolkit desktop interface](assets/video-toolkit-ui.png)
 
+<sub>Footage: Big Buck Bunny, (c) copyright 2008, Blender Foundation / www.bigbuckbunny.org, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). [Media notes](assets/readme/ATTRIBUTION.md).</sub>
+
 | Workflow | Implementation |
 | --- | --- |
 | Extract timestamp ranges | [Clipper](crates/clipper) |
@@ -259,6 +315,36 @@ The existing desktop app and CLI remain available: clip recordings, replace audi
 | Save and reuse settings | [Profile system](crates/profile_system) |
 
 FFmpeg and ffprobe are separate runtime dependencies. GIF transparency can modify inputs in place; review its backup option. Dynamically loaded plugins execute native code.
+
+</details>
+
+## Questions
+
+<details>
+<summary><b>Does anything leave my machine?</b></summary>
+
+Conversion, editing, previews and file tools run locally with the engines above; there is no account and no telemetry. Downloads fetch only the link you enter. The Video Agent sends consented JPEG samples and bounded task metadata to OpenAI only after you configure a key and agree for that task; source video, audio and local paths stay on the device.
+
+</details>
+
+<details>
+<summary><b>Are my originals changed, and how is an output checked?</b></summary>
+
+Originals are read, never modified. New files get a `.converted` suffix in the output folder and never replace an existing file. Media outputs are fully decoded, PDFs are reopened and counted, and document containers are re-read before a job is marked ready; failed or cancelled jobs leave no partial files.
+
+</details>
+
+<details>
+<summary><b>What happens when FFmpeg or ImageMagick is missing?</b></summary>
+
+The sidebar's engine card turns amber and Settings lists each engine with its install command and a Copy button. Thumbnails fall back to type icons, and conversions that need a missing engine report it instead of starting.
+
+</details>
+
+<details>
+<summary><b>Why Rust and egui?</b></summary>
+
+A single native binary keeps the desktop, CLI and MCP server on the same typed request and validation code, so a safety rule (no overwrites, restricted demuxers, sandboxed ImageMagick coders) is written once. egui's immediate mode keeps UI state in plain Rust structs that unit tests can drive, including the command palette's keyboard handling.
 
 </details>
 
@@ -484,6 +570,8 @@ video-toolkit
 ├── src/                    GUI/CLI entry point
 ├── crates/
 │   ├── common             FFmpeg process, formats, validation, errors
+│   ├── file_conversion    media and image conversion, previews, restricted inputs
+│   ├── file_workflows     PDF, subtitle, document and download workflows
 │   ├── video_agent        typed observations, plans, approval, durable execution
 │   ├── clipper            timestamp-based extraction
 │   ├── gif_converter      palette generation and size optimization

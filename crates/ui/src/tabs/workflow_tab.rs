@@ -1,4 +1,5 @@
 use crate::theme::{self, Icon};
+use crate::toast;
 use eframe::egui::{self, Color32, RichText, Ui};
 use file_conversion::{CancelToken, JobState};
 use file_workflows::{
@@ -400,6 +401,17 @@ impl WorkflowTab {
                         "Queue finished. Check the results for details.".into()
                     });
                     *self.status.lock().unwrap() = self.notice.clone().unwrap();
+                    let kind = if report.success() {
+                        toast::Kind::Success
+                    } else {
+                        toast::Kind::Warning
+                    };
+                    let text = self.notice.clone().unwrap_or_default();
+                    match self.queue.iter().find_map(|job| job.outputs.first()) {
+                        Some(output) => toast::with_reveal(ctx, kind, text, output.clone()),
+                        None => toast::notify(ctx, kind, text),
+                    }
+                    toast::request_attention(ctx);
                     self.finish_worker();
                     break;
                 }
@@ -415,6 +427,7 @@ impl WorkflowTab {
                     }
                     self.notice = Some("Task worker stopped unexpectedly".into());
                     *self.status.lock().unwrap() = self.notice.clone().unwrap();
+                    toast::error(ctx, "The task worker stopped unexpectedly.");
                     *self.processing.lock().unwrap() = false;
                     self.finish_worker();
                     break;
@@ -1386,21 +1399,23 @@ impl WorkflowTab {
                                     "Open"
                                 };
                                 if ui.add(theme::small_button(label)).clicked() {
-                                    if let Err(e) = open_path(output) {
+                                    if let Err(e) = crate::os::open(output) {
                                         error = Some(e.to_string());
                                     }
                                 }
-                                if ui.add(theme::small_button("Folder")).clicked() {
-                                    if let Some(parent) = output.parent() {
-                                        if let Err(e) = open_path(parent) {
-                                            error = Some(e.to_string());
-                                        }
+                                if ui
+                                    .add(theme::small_button(crate::os::reveal_label()))
+                                    .clicked()
+                                {
+                                    if let Err(e) = crate::os::reveal(output) {
+                                        error = Some(e.to_string());
                                     }
                                 }
                                 if ui.add(theme::small_button("Copy path")).clicked() {
                                     ui.output_mut(|out| {
                                         out.copied_text = output.display().to_string()
                                     });
+                                    toast::success(ui.ctx(), "Path copied");
                                 }
                             });
                         }
@@ -1568,33 +1583,6 @@ fn output_picker(ui: &mut Ui, output: &mut String) {
         },
     );
 }
-fn open_path(path: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let mut command = std::process::Command::new("open");
-    #[cfg(target_os = "windows")]
-    let mut command = std::process::Command::new("explorer");
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = std::process::Command::new("xdg-open");
-    #[cfg(any(unix, target_os = "windows"))]
-    {
-        command
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(|_| ())
-    }
-    #[cfg(not(any(unix, target_os = "windows")))]
-    {
-        let _ = path;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Opening files is unsupported",
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

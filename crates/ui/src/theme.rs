@@ -245,8 +245,7 @@ pub fn appearance() -> Appearance {
 }
 
 fn appearance_path() -> Option<std::path::PathBuf> {
-    directories::ProjectDirs::from("com", "video-toolkit", "VideoToolKit")
-        .map(|dirs| dirs.config_dir().join("appearance.json"))
+    crate::os::config_file("appearance.json")
 }
 
 /// Read the saved preference. `VTK_THEME` overrides it for screenshot runs.
@@ -374,6 +373,20 @@ pub enum Icon {
     Sparkle,
     Play,
     Shield,
+    CheckCircle,
+    Info,
+    Alert,
+    Warning,
+    Copy,
+    External,
+    Clock,
+    Sun,
+    Moon,
+    Contrast,
+    /// ⌘, for shortcut hints.
+    Command,
+    /// ↵, for shortcut hints.
+    Return,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -424,16 +437,16 @@ pub fn configure(ctx: &egui::Context, system: Option<eframe::Theme>) {
         BOLD.into(),
         FontData::from_static(include_bytes!("../../../assets/fonts/DM-Sans-Bold.ttf")),
     );
-    let fallbacks = fonts
+    // egui's bundled Hack face covers key symbols such as ↵ and ⇧.
+    let mut fallbacks = fonts
         .families
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "dm-sans".into());
+    fallbacks.push("Hack".into());
+    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
+    proportional.insert(0, "dm-sans".into());
+    proportional.push("Hack".into());
     for (family, face) in [(SEMIBOLD, SEMIBOLD), (BOLD, BOLD)] {
         let mut stack = vec![face.to_string()];
         stack.extend(fallbacks.iter().cloned());
@@ -978,18 +991,87 @@ pub fn shortcut_label(key: &str) -> String {
 
 /// A keyboard-shortcut hint drawn as a small key cap.
 pub fn kbd(ui: &mut Ui, text: &str) -> Response {
-    let p = palette();
-    let font = semibold(11.0);
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, p.muted);
-    let size = vec2(galley.size().x + 12.0, 20.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter()
-        .rect(rect, 5.0, p.sunken, Stroke::new(1.0_f32, p.line_strong));
-    ui.painter().galley(
-        pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-    );
+    let (rect, response) = ui.allocate_exact_size(key_cap_size(ui.painter(), text), Sense::hover());
+    paint_key_cap(ui.painter(), rect, text);
     response
+}
+
+/// Size of a key cap for `keys`.
+pub fn key_cap_size(painter: &Painter, keys: &str) -> Vec2 {
+    vec2(keys_width(painter, keys, semibold(11.0)) + 12.0, 20.0)
+}
+
+/// Paint a key cap such as `esc` or `⌘K` filling `rect`.
+pub fn paint_key_cap(painter: &Painter, rect: Rect, keys: &str) {
+    let p = palette();
+    painter.rect(rect, 5.0, p.sunken, Stroke::new(1.0_f32, p.line_strong));
+    paint_keys(
+        painter,
+        pos2(rect.left() + 6.0, rect.center().y),
+        keys,
+        semibold(11.0),
+        p.muted,
+    );
+}
+
+/// Characters drawn as vector glyphs in shortcut hints: no bundled face has
+/// ⌘ and ↵ at the weight of the surrounding text.
+fn key_glyph(character: char) -> Option<Icon> {
+    match character {
+        '\u{2318}' => Some(Icon::Command),
+        '\u{21B5}' => Some(Icon::Return),
+        _ => None,
+    }
+}
+
+/// Paint a shortcut such as `⌘K` or `⌘↵` starting at `at` (left edge,
+/// vertical centre). Returns the width used.
+pub fn paint_keys(painter: &Painter, at: Pos2, keys: &str, font: FontId, color: Color32) -> f32 {
+    lay_out_keys(painter, at, keys, font, color, true)
+}
+
+/// Width of a shortcut painted with [`paint_keys`].
+pub fn keys_width(painter: &Painter, keys: &str, font: FontId) -> f32 {
+    lay_out_keys(painter, Pos2::ZERO, keys, font, Color32::TRANSPARENT, false)
+}
+
+fn lay_out_keys(
+    painter: &Painter,
+    at: Pos2,
+    keys: &str,
+    font: FontId,
+    color: Color32,
+    draw: bool,
+) -> f32 {
+    let glyph = font.size * 0.86;
+    let mut x = at.x;
+    let mut text = String::new();
+    let flush = |text: &mut String, x: &mut f32| {
+        if !text.is_empty() {
+            let galley = painter.layout_no_wrap(std::mem::take(text), font.clone(), color);
+            let width = galley.size().x;
+            if draw {
+                painter.galley(pos2(*x, at.y - galley.size().y / 2.0), galley);
+            }
+            *x += width;
+        }
+    };
+    for character in keys.chars() {
+        match key_glyph(character) {
+            Some(icon) => {
+                flush(&mut text, &mut x);
+                if draw {
+                    let rect =
+                        Rect::from_min_size(pos2(x + 0.5, at.y - glyph / 2.0), vec2(glyph, glyph));
+                    paint_icon(painter, rect, icon, color);
+                }
+                x += glyph + 2.0;
+            }
+            None => text.push(character),
+        }
+    }
+    flush(&mut text, &mut x);
+    x - at.x
 }
 
 /// Icon and short text allocated as one unit, so wrapping rows keep them
@@ -1477,6 +1559,132 @@ pub fn paint_icon(p: &Painter, r: Rect, kind: Icon, color: Color32) {
             line((0.35, 0.5), (0.47, 0.62));
             line((0.47, 0.62), (0.66, 0.4));
         }
+        Icon::CheckCircle => {
+            p.circle_stroke(at(0.5, 0.5), r.width() * 0.4, stroke);
+            line((0.33, 0.52), (0.45, 0.64));
+            line((0.45, 0.64), (0.68, 0.38));
+        }
+        Icon::Info => {
+            p.circle_stroke(at(0.5, 0.5), r.width() * 0.4, stroke);
+            line((0.5, 0.47), (0.5, 0.7));
+            p.circle_filled(at(0.5, 0.31), stroke.width * 0.8, color);
+        }
+        Icon::Alert => {
+            p.circle_stroke(at(0.5, 0.5), r.width() * 0.4, stroke);
+            line((0.5, 0.29), (0.5, 0.54));
+            p.circle_filled(at(0.5, 0.69), stroke.width * 0.8, color);
+        }
+        Icon::Warning => {
+            p.add(Shape::closed_line(
+                vec![at(0.5, 0.12), at(0.92, 0.85), at(0.08, 0.85)],
+                stroke,
+            ));
+            line((0.5, 0.39), (0.5, 0.6));
+            p.circle_filled(at(0.5, 0.72), stroke.width * 0.8, color);
+        }
+        Icon::Copy => {
+            box_at((0.14, 0.34), (0.66, 0.86), r.width() * 0.08);
+            line((0.34, 0.34), (0.34, 0.14));
+            line((0.34, 0.14), (0.86, 0.14));
+            line((0.86, 0.14), (0.86, 0.66));
+            line((0.86, 0.66), (0.66, 0.66));
+        }
+        Icon::External => {
+            line((0.44, 0.18), (0.18, 0.18));
+            line((0.18, 0.18), (0.18, 0.82));
+            line((0.18, 0.82), (0.82, 0.82));
+            line((0.82, 0.82), (0.82, 0.56));
+            line((0.48, 0.52), (0.84, 0.16));
+            line((0.58, 0.16), (0.84, 0.16));
+            line((0.84, 0.16), (0.84, 0.42));
+        }
+        Icon::Clock => {
+            p.circle_stroke(at(0.5, 0.5), r.width() * 0.4, stroke);
+            line((0.5, 0.5), (0.5, 0.27));
+            line((0.5, 0.5), (0.66, 0.6));
+        }
+        Icon::Sun => {
+            p.circle_stroke(at(0.5, 0.5), r.width() * 0.17, stroke);
+            for ray in 0..8 {
+                let (sin, cos) = (ray as f32 * std::f32::consts::TAU / 8.0).sin_cos();
+                line(
+                    (0.5 + 0.31 * cos, 0.5 + 0.31 * sin),
+                    (0.5 + 0.43 * cos, 0.5 + 0.43 * sin),
+                );
+            }
+        }
+        Icon::Moon => {
+            // Crescent: the part of one disc not covered by an offset disc.
+            let outer = (at(0.46, 0.54), r.width() * 0.36);
+            let bite = (at(0.7, 0.32), r.width() * 0.3);
+            let arc = |(centre, radius): (Pos2, f32),
+                       (other, other_radius): (Pos2, f32),
+                       inside: bool,
+                       start: f32| {
+                (0..=48)
+                    .filter_map(|step| {
+                        let angle = start + step as f32 / 48.0 * std::f32::consts::TAU;
+                        let point = centre + radius * Vec2::angled(angle);
+                        ((point.distance(other) < other_radius) == inside).then_some(point)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // Start each sweep where its kept part is not split in two.
+            let mut points = arc(outer, bite, false, (bite.0 - outer.0).angle());
+            let mut edge = arc(bite, outer, true, (bite.0 - outer.0).angle());
+            if let (Some(end), Some(first), Some(last)) = (points.last(), edge.first(), edge.last())
+            {
+                if end.distance(*first) > end.distance(*last) {
+                    edge.reverse();
+                }
+            }
+            points.extend(edge);
+            p.add(Shape::closed_line(points, stroke));
+        }
+        Icon::Contrast => {
+            let (centre, radius) = (at(0.5, 0.5), r.width() * 0.38);
+            p.circle_stroke(centre, radius, stroke);
+            let half = (0..=16)
+                .map(|step| {
+                    let angle =
+                        -std::f32::consts::FRAC_PI_2 + step as f32 / 16.0 * std::f32::consts::PI;
+                    centre + radius * Vec2::angled(angle)
+                })
+                .collect();
+            p.add(Shape::convex_polygon(half, color, Stroke::NONE));
+        }
+        Icon::Command => {
+            // A square whose sides run on into loops at each corner.
+            let (a, b, loop_radius) = (0.37, 0.63, 0.15);
+            let thin = Stroke::new(stroke.width * 0.85, color);
+            for y in [a, b] {
+                p.line_segment([at(a - loop_radius, y), at(b + loop_radius, y)], thin);
+            }
+            for x in [a, b] {
+                p.line_segment([at(x, a - loop_radius), at(x, b + loop_radius)], thin);
+            }
+            // Each loop skips the quarter that faces the square.
+            for (centre, start) in [
+                ((a - loop_radius, a - loop_radius), 90.0_f32),
+                ((b + loop_radius, a - loop_radius), 180.0),
+                ((b + loop_radius, b + loop_radius), 270.0),
+                ((a - loop_radius, b + loop_radius), 0.0),
+            ] {
+                let points = (0..=18)
+                    .map(|step| {
+                        let angle = (start + step as f32 * 15.0).to_radians();
+                        at(centre.0, centre.1) + r.width() * loop_radius * Vec2::angled(angle)
+                    })
+                    .collect();
+                p.add(Shape::line(points, thin));
+            }
+        }
+        Icon::Return => {
+            line((0.8, 0.16), (0.8, 0.6));
+            line((0.8, 0.6), (0.2, 0.6));
+            line((0.4, 0.4), (0.2, 0.6));
+            line((0.2, 0.6), (0.4, 0.8));
+        }
     }
 }
 
@@ -1566,6 +1774,22 @@ mod tests {
             assert_eq!(Appearance::from_key(appearance.key()), Some(appearance));
         }
         assert_eq!(Appearance::from_key("sepia"), None);
+    }
+
+    #[test]
+    fn key_symbols_render_in_every_ui_weight() {
+        let context = egui::Context::default();
+        configure(&context, None);
+        let _ = context.run(egui::RawInput::default(), |ctx| {
+            for font in [FontId::proportional(12.0), semibold(12.0), bold(12.0)] {
+                assert!(
+                    ctx.fonts(
+                        |fonts| fonts.has_glyphs(&font, "\u{2318}\u{21B5}\u{2191}\u{2193}\u{21E7}")
+                    ),
+                    "{font:?}"
+                );
+            }
+        });
     }
 
     #[test]
