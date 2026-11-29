@@ -91,19 +91,20 @@ impl GifConverterTab {
                     ui.label(
                         egui::RichText::new("Leave empty to keep the source width")
                             .size(12.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                 });
                 theme::field(ui, "Frame rate", |ui| {
                     small(ui, &mut self.fps, "10");
-                    ui.label(egui::RichText::new("fps").size(12.0).color(theme::MUTED));
+                    ui.label(egui::RichText::new("fps").size(12.0).color(theme::muted()));
                 });
                 theme::field(ui, "Size limit", |ui| {
                     small(ui, &mut self.max_size, "5.0");
-                    ui.label(egui::RichText::new("MB").size(12.0).color(theme::MUTED));
+                    ui.label(egui::RichText::new("MB").size(12.0).color(theme::muted()));
                 });
                 theme::field(ui, "Optimise", |ui| {
-                    ui.checkbox(
+                    theme::checkbox(
+                        ui,
                         &mut self.optimize,
                         "Try several settings to meet the size limit",
                     );

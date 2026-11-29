@@ -17,10 +17,13 @@
 </div>
 
 <p align="center">
-  <img src="assets/readme/convert.png" alt="The Convert page: tool search, quick-start presets, a file drop zone and a separate conversion queue" width="100%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/convert-dark.png">
+  <img src="assets/readme/convert-light.png" alt="The Convert page after converting three videos: each one verified in the queue, with Show in folder and Copy path" width="100%">
+</picture>
 </p>
 
-One native Rust app, one CLI and one MCP server, sharing the same typed workflow cores. Everything runs on your machine: no account, no upload, and every output is verified before it is marked ready.
+One native Rust app, one CLI and one MCP server, sharing the same typed workflow cores. Everything runs on your machine: no account, no upload, and every output is verified before it is marked ready. The desktop follows your system's light or dark appearance.
 
 ## Features
 
@@ -30,14 +33,39 @@ One native Rust app, one CLI and one MCP server, sharing the same typed workflow
 | **📝 Documents**<br>Text, Markdown, HTML, Word, RTF, ODT, EPUB and PDF in; 6 targets out. | **⬇️ Downloads**<br>Direct files via curl, media links via yt-dlp — only when you ask. | **✂️ Editors**<br>Clip ranges, make GIFs, transparent GIF backgrounds, split and merge. |
 | **🤖 Video Agent**<br>Model-proposed rough cuts with human review and exact-plan approval. | **🧰 Automation**<br>Batches, reusable profiles, local plugins, a JSON CLI and an MCP server. | **🛡️ Safe by default**<br>Originals untouched, outputs decoded and checked, nothing overwritten. |
 
+<p align="center">
+  <img src="assets/readme/tour.gif" alt="A short tour: three videos convert and verify in the queue, then the same view in dark mode, the Video Agent's sampled evidence frames, and the Editors page" width="100%">
+  <br><sub>A real conversion, recorded from the app. The GIF itself was made with Video Toolkit's own <code>gif-converter</code>.</sub>
+</p>
+
 <table>
   <tr>
-    <td width="50%"><img src="assets/readme/tools.png" alt="File tools: the PDF studio with tool picker, drop zone, options and output"><br><sub><b>File tools</b> — PDF, subtitle, document and download studios with a shared queue.</sub></td>
-    <td width="50%"><img src="assets/readme/editors.png" alt="Editors gallery with media and document tool cards"><br><sub><b>Editors</b> — focused tools for cutting, looping and combining media.</sub></td>
+    <td width="50%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/tools-dark.png">
+  <img src="assets/readme/tools-light.png" alt="File tools: the PDF studio with tool picker, drop zone, options and output">
+</picture>
+<br><sub><b>File tools</b> — PDF, subtitle, document and download studios with a shared queue.</sub></td>
+    <td width="50%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/editors-dark.png">
+  <img src="assets/readme/editors-light.png" alt="Editors gallery with media and document tool cards">
+</picture>
+<br><sub><b>Editors</b> — focused tools for cutting, looping and combining media.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="assets/readme/clipper.png" alt="Clip video form with source, time ranges and output sections"><br><sub><b>Clip video</b> — precise time ranges, format and codec options.</sub></td>
-    <td width="50%"><img src="assets/readme/agent-review.png" alt="Video Agent human-review step with the budget sidebar and clip editor"><br><sub><b>Video Agent</b> — review, trim and approve the exact cut before export.</sub></td>
+    <td width="50%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/clipper-dark.png">
+  <img src="assets/readme/clipper-light.png" alt="Clip video form with source, time ranges and output sections">
+</picture>
+<br><sub><b>Clip video</b> — precise time ranges, format and codec options.</sub></td>
+    <td width="50%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/agent-review-dark.png">
+  <img src="assets/readme/agent-review-light.png" alt="Video Agent human-review step with the budget sidebar and clip editor">
+</picture>
+<br><sub><b>Video Agent</b> — review, trim and approve the exact cut before export.</sub></td>
   </tr>
 </table>
 
@@ -50,9 +78,12 @@ brew install ffmpeg imagemagick ghostscript   # macOS; see the full guide for Li
 ./scripts/setup-file-workflows.sh             # private Python runtime for PDF, Pandoc and yt-dlp
 cargo build --locked --release
 ./target/release/video-toolkit                # open the desktop app
+./target/release/video-toolkit open ~/Movies/*.mov   # …or open it with files loaded
 ```
 
 Document → PDF also needs LibreOffice (on `PATH` or via `VIDEO_TOOLKIT_SOFFICE`).
+
+In the desktop, drop files anywhere, press <kbd>⌘K</kbd> to search tools, <kbd>⌘O</kbd> to add files and <kbd>⌘1</kbd>–<kbd>⌘7</kbd> to switch pages (<kbd>Ctrl</kbd> on Windows and Linux). Appearance can be set to System, Light or Dark in Settings.
 
 <details>
 <summary><b>CLI and MCP examples</b></summary>
@@ -115,7 +146,10 @@ Choose local footage, describe the desired cut and generate a storyboard. The **
 
 [Setup, credentials and platform requirements](docs/video-agent.md#run-the-desktop-application) · [Cloud-data boundary](docs/video-agent.md#use-the-native-workflow)
 
-![The Video Agent's observed-frames step: sampled evidence frames, the cloud-consent boundary and the budget sidebar](assets/readme/agent-observe.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/agent-observe-dark.jpg">
+  <img src="assets/readme/agent-observe-light.jpg" alt="The Video Agent's observed-frames step: sampled evidence frames, the cloud-consent boundary and the budget sidebar">
+</picture>
 
 <sub>Current interface with a local manual draft and zero model calls. Footage: (c) copyright 2008, Blender Foundation / www.bigbuckbunny.org, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).</sub>
 

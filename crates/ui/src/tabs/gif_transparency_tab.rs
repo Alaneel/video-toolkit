@@ -68,7 +68,7 @@ impl GifTransparencyTab {
                             .inner_margin(egui::Margin::symmetric(12.0, 6.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    theme::icon_tile(ui, Icon::Image, theme::HUE_IMAGE, 26.0);
+                                    theme::icon_tile(ui, Icon::Image, theme::hue_image(), 26.0);
                                     let name = path
                                         .file_name()
                                         .map(|n| n.to_string_lossy().into_owned())
@@ -102,8 +102,12 @@ impl GifTransparencyTab {
         );
 
         theme::section(ui, "Options", None, |ui| {
-            ui.checkbox(&mut self.recursive, "Include subfolders");
-            ui.checkbox(&mut self.create_backup, "Keep a backup of each original");
+            theme::checkbox(ui, &mut self.recursive, "Include subfolders");
+            theme::checkbox(
+                ui,
+                &mut self.create_backup,
+                "Keep a backup of each original",
+            );
         });
 
         let button_text = if self.directory_mode {

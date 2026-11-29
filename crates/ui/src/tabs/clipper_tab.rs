@@ -122,7 +122,8 @@ impl ClipperTab {
                 );
             });
             theme::field(ui, "Speed", |ui| {
-                ui.checkbox(
+                theme::checkbox(
+                    ui,
                     &mut self.copy_codec,
                     "Copy codec — faster, cuts on keyframes",
                 );

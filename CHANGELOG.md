@@ -26,7 +26,14 @@ All notable changes to Video Toolkit are documented here. The project follows [S
 - Restyle every Toolkit page on that system: grouped labelled sidebar with an engine-status card, Convert quick-start cards and dashed drop zone, File tools sections, editor breadcrumbs and form cards, Batches/Profiles/Plugins cards, and Settings paths shown relative to `~`.
 - Bring the Video Agent window onto the same light theme with a numbered step bar, budget meters and tone-coded banners; all consent, budget and verification wording is unchanged.
 - OGG output falls back to FFmpeg's built-in (stereo) Vorbis encoder when the FFmpeg build lacks `libvorbis`, as current Homebrew builds do.
-- Add an opt-in `VTK_SCREENSHOT`/`VTK_PAGE` capture hook for refreshing documentation screenshots, and refresh `assets/video-toolkit-ui.png`.
+- Add dark mode: a runtime light/dark palette that follows the system appearance, with a System / Light / Dark choice in Settings that is saved and shared by both windows. Re-apply the palette when eframe swaps in stock visuals after a macOS theme change.
+- Give both windows real app icons (window, Dock and the local `.app` bundle's `.icns`).
+- Drop files on any page (with a full-window drop overlay naming the destination), `video-toolkit open <files…>` to open the desktop with files loaded, and keyboard shortcuts: ⌘1–⌘7 pages, ⌘K tool search, ⌘O add files (Ctrl elsewhere).
+- Replace egui's checkboxes and radios with design-system controls (accent fill, animated check, focus ring); add icon buttons and key-cap hints.
+- Fix layout bugs found at minimum window sizes: a wrapping row that widened the Convert column, nested lists collapsing to 64 px, the File tools narrow split, truncated quick-start cards and the Agent header overflowing at 980 px.
+- Show missing engines' install commands with a Copy button; Batches settings, Profiles forms and the Agent evidence grid now use the shared form and layout components.
+- Test palette contrast (WCAG ratios for both appearances), which raised the light-mode danger colour to meet 4.5:1.
+- Add an opt-in `VTK_SCREENSHOT`/`VTK_PAGE` capture hook (sizes, themes, simulated drags and `%03d` frame recording) for refreshing documentation screenshots and the README tour GIF, and refresh `assets/video-toolkit-ui.png`.
 
 ### Local file conversion
 

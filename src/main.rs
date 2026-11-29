@@ -1,5 +1,4 @@
 use clap::{Parser, Subcommand};
-use eframe::NativeOptions;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +11,6 @@ use merger::merge_audio_video_with_format;
 use plugin_system::PluginManager;
 use profile_system::{Profile, ProfileManager, ProfileType};
 use splitter::split_video_with_format;
-use ui::VideoToolKitApp;
 
 mod conversion_cli;
 mod file_mcp;
@@ -31,6 +29,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Open the desktop app with files or folders loaded
+    ///
+    /// Media lands in Convert; PDFs, subtitles and documents open in their
+    /// File tools studio.
+    Open {
+        #[clap(required = true, num_args = 1..)]
+        files: Vec<PathBuf>,
+    },
+
     /// Convert local video, audio or raster images; one or several queued inputs
     Convert(conversion_cli::ConvertArgs),
 
@@ -679,22 +686,7 @@ fn main() -> Result<(), eframe::Error> {
 
     // Run GUI if no subcommand is provided
     if cli.command.is_none() {
-        let options = NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1280.0, 860.0])
-                .with_min_inner_size([1100.0, 740.0]),
-            ..Default::default()
-        };
-        return eframe::run_native(
-            "Video Toolkit",
-            options,
-            Box::new(move |cc| {
-                ui::theme::configure(&cc.egui_ctx);
-                Box::new(VideoToolKitApp::with_profiles_directory(
-                    cli.profiles_dir.as_deref(),
-                ))
-            }),
-        );
+        return ui::run_toolkit(cli.profiles_dir.as_deref(), Vec::new());
     }
 
     // Otherwise, run the appropriate command-line tool
@@ -721,6 +713,13 @@ fn main() -> Result<(), eframe::Error> {
         }
         Commands::Agent { workspace } => {
             return ui::run_video_agent(workspace);
+        }
+        Commands::Open { files } => {
+            if let Some(missing) = files.iter().find(|path| !path.exists()) {
+                eprintln!("Error: {} does not exist.", missing.display());
+                std::process::exit(2);
+            }
+            return ui::run_toolkit(cli.profiles_dir.as_deref(), files);
         }
         Commands::AgentTask(options) => {
             let command_name = options.command.name();

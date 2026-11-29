@@ -148,10 +148,14 @@ impl MergerTab {
                     }
                 });
                 theme::field(ui, "Length", |ui| {
-                    ui.checkbox(&mut self.use_shortest, "Stop when the shorter input ends");
+                    theme::checkbox(
+                        ui,
+                        &mut self.use_shortest,
+                        "Stop when the shorter input ends",
+                    );
                 });
                 theme::field(ui, "Speed", |ui| {
-                    ui.checkbox(&mut self.copy_codec, "Copy streams without re-encoding");
+                    theme::checkbox(ui, &mut self.copy_codec, "Copy streams without re-encoding");
                 });
             },
         );

@@ -260,7 +260,7 @@ impl BatchTab {
                 ui.set_width(ui.available_width());
                 theme::status_dot(
                     ui,
-                    theme::ACCENT,
+                    theme::accent(),
                     &format!("Profile “{name}” loaded — adjust anything below."),
                 );
             });
@@ -273,15 +273,19 @@ impl BatchTab {
             Some("What to do with every file in the batch."),
             |ui| {
                 let operations = [
-                    (BatchOperationType::Clipper, "Clip", theme::HUE_VIDEO),
-                    (BatchOperationType::GifConverter, "GIF", theme::HUE_SUBTITLE),
+                    (BatchOperationType::Clipper, "Clip", theme::hue_video()),
+                    (
+                        BatchOperationType::GifConverter,
+                        "GIF",
+                        theme::hue_subtitle(),
+                    ),
                     (
                         BatchOperationType::GifTransparency,
                         "Transparency",
-                        theme::HUE_IMAGE,
+                        theme::hue_image(),
                     ),
-                    (BatchOperationType::Splitter, "Split", theme::HUE_DOWNLOAD),
-                    (BatchOperationType::Merger, "Merge", theme::HUE_AUDIO),
+                    (BatchOperationType::Splitter, "Split", theme::hue_download()),
+                    (BatchOperationType::Merger, "Merge", theme::hue_audio()),
                 ];
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -321,7 +325,7 @@ impl BatchTab {
                                     Icon::Document
                                 },
                                 16.0,
-                                theme::MUTED,
+                                theme::muted(),
                             );
                             ui.add(
                                 egui::Label::new(
@@ -357,10 +361,10 @@ impl BatchTab {
             });
             ui.add_space(4.0);
             theme::field(ui, "Folders", |ui| {
-                ui.checkbox(&mut self.recursive, "Include subfolders");
+                theme::checkbox(ui, &mut self.recursive, "Include subfolders");
             });
             theme::field(ui, "Speed", |ui| {
-                ui.checkbox(&mut self.parallel, "Process files in parallel");
+                theme::checkbox(ui, &mut self.parallel, "Process files in parallel");
             });
             theme::field(ui, "Only matching", |ui| {
                 ui.add(
@@ -388,8 +392,7 @@ impl BatchTab {
                     | BatchOperationType::Splitter
                     | BatchOperationType::Merger
             ) {
-                ui.horizontal(|ui| {
-                    ui.label("Output format");
+                theme::field(ui, "Output format", |ui| {
                     ComboBox::from_id_source("batch_output_format")
                         .selected_text(self.output_format.to_string())
                         .show_ui(ui, |ui| {
@@ -512,147 +515,141 @@ impl BatchTab {
     }
 
     fn clipper_settings_ui(&mut self, ui: &mut Ui) {
-        // Output directory
-        ui.horizontal(|ui| {
-            ui.label("Output Directory:");
-            crate::theme::text_input(ui, &mut self.clipper_output_dir);
-            if ui.button("Browse").clicked() {
+        theme::field(ui, "Output folder", |ui| {
+            if theme::path_input(ui, &mut self.clipper_output_dir, "Folder for the clips") {
                 if let Some(path) = rfd::FileDialog::new().pick_folder() {
                     self.clipper_output_dir = path.to_string_lossy().to_string();
                 }
             }
         });
-
-        // Time ranges
-        ui.label("Time Ranges (format: START-END, e.g., 00:01:00-00:02:00):");
-
         let mut remove_idx = None;
-        let mut ranges = self.clipper_time_ranges.clone();
-
-        // First collect the user interactions without mutable references
-        for i in 0..ranges.len() {
-            let can_remove = ranges.len() > 1;
-            let mut remove_this = false;
-
-            ui.horizontal(|ui| {
-                ui.label(format!("Range {}:", i + 1));
-                crate::theme::text_input(ui, &mut ranges[i]);
-                if ui.button("Remove").clicked() && can_remove {
-                    remove_this = true;
+        let can_remove = self.clipper_time_ranges.len() > 1;
+        for (i, range) in self.clipper_time_ranges.iter_mut().enumerate() {
+            theme::field(ui, &format!("Clip {}", i + 1), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(range)
+                        .margin(egui::vec2(10.0, 7.0))
+                        .hint_text("00:00:00-00:00:10")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width((ui.available_width() - 96.0).max(120.0)),
+                );
+                if ui
+                    .add_enabled(can_remove, theme::secondary_button("Remove"))
+                    .clicked()
+                {
+                    remove_idx = Some(i);
                 }
             });
-
-            if remove_this {
-                remove_idx = Some(i);
-            }
         }
-
-        self.clipper_time_ranges = ranges;
-
-        // Remove range if needed
         if let Some(idx) = remove_idx {
-            if self.clipper_time_ranges.len() > 1 {
-                self.clipper_time_ranges.remove(idx);
-            }
+            self.clipper_time_ranges.remove(idx);
         }
-
-        // Add new range button
-        if ui.button("Add Time Range").clicked() {
-            self.clipper_time_ranges.push(String::new());
-        }
-
-        // Options
-        ui.checkbox(
-            &mut self.clipper_copy_codec,
-            "Copy codec (faster but less precise)",
-        );
-
         ui.horizontal(|ui| {
-            ui.label("Suffix:");
-            crate::theme::text_input(ui, &mut self.clipper_suffix);
+            ui.add_space(168.0);
+            if ui.add(theme::secondary_button("+ Add range")).clicked() {
+                self.clipper_time_ranges.push(String::new());
+            }
+        });
+        theme::field(ui, "File suffix", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.clipper_suffix)
+                    .margin(egui::vec2(10.0, 7.0))
+                    .hint_text("Optional, e.g. _clip")
+                    .desired_width(240.0),
+            );
+        });
+        theme::field(ui, "Speed", |ui| {
+            theme::checkbox(
+                ui,
+                &mut self.clipper_copy_codec,
+                "Copy codec — faster, cuts on keyframes",
+            );
         });
     }
 
     fn gif_converter_settings_ui(&mut self, ui: &mut Ui) {
-        // Output directory
-        ui.horizontal(|ui| {
-            ui.label("Output Directory:");
-            crate::theme::text_input(ui, &mut self.gif_output_dir);
-            if ui.button("Browse").clicked() {
+        theme::field(ui, "Output folder", |ui| {
+            if theme::path_input(ui, &mut self.gif_output_dir, "Folder for the GIFs") {
                 if let Some(path) = rfd::FileDialog::new().pick_folder() {
                     self.gif_output_dir = path.to_string_lossy().to_string();
                 }
             }
         });
-
-        // Width, FPS, and size settings
-        ui.horizontal(|ui| {
-            ui.label("Width:");
-            crate::theme::text_input(ui, &mut self.gif_width);
-            ui.label("(leave empty for auto)");
+        let small = |ui: &mut Ui, value: &mut String, hint: &str| {
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .margin(egui::vec2(10.0, 7.0))
+                    .hint_text(hint)
+                    .desired_width(120.0),
+            );
+        };
+        theme::field(ui, "Width (px)", |ui| {
+            small(ui, &mut self.gif_width, "Auto");
+            theme::hint(ui, "Leave empty to keep the source width");
         });
-
-        ui.horizontal(|ui| {
-            ui.label("FPS:");
-            crate::theme::text_input(ui, &mut self.gif_fps);
+        theme::field(ui, "Frame rate", |ui| {
+            small(ui, &mut self.gif_fps, "10");
+            theme::hint(ui, "fps");
         });
-
-        ui.horizontal(|ui| {
-            ui.label("Max Size (MB):");
-            crate::theme::text_input(ui, &mut self.gif_max_size);
+        theme::field(ui, "Size limit", |ui| {
+            small(ui, &mut self.gif_max_size, "5.0");
+            theme::hint(ui, "MB");
         });
-
-        // Optimization option
-        ui.checkbox(
-            &mut self.gif_optimize,
-            "Optimize (try multiple settings to achieve size target)",
-        );
+        theme::field(ui, "Optimise", |ui| {
+            theme::checkbox(
+                ui,
+                &mut self.gif_optimize,
+                "Try several settings to meet the size limit",
+            );
+        });
     }
 
     fn gif_transparency_settings_ui(&mut self, ui: &mut Ui) {
-        // Backup option
-        ui.checkbox(
-            &mut self.transparency_backup,
-            "Create backup of original files",
-        );
+        theme::field(ui, "Backups", |ui| {
+            theme::checkbox(
+                ui,
+                &mut self.transparency_backup,
+                "Keep a backup of each original",
+            );
+        });
     }
 
     fn splitter_settings_ui(&mut self, ui: &mut Ui) {
-        // Output directory
-        ui.horizontal(|ui| {
-            ui.label("Output Directory:");
-            crate::theme::text_input(ui, &mut self.splitter_output_dir);
-            if ui.button("Browse").clicked() {
+        theme::field(ui, "Output folder", |ui| {
+            if theme::path_input(ui, &mut self.splitter_output_dir, "Folder for the slices") {
                 if let Some(path) = rfd::FileDialog::new().pick_folder() {
                     self.splitter_output_dir = path.to_string_lossy().to_string();
                 }
             }
         });
-
-        // Prefix and encoding options
-        ui.horizontal(|ui| {
-            ui.label("Filename Prefix:");
-            crate::theme::text_input(ui, &mut self.splitter_prefix);
+        theme::field(ui, "File name prefix", |ui| {
+            theme::text_input(ui, &mut self.splitter_prefix);
         });
-
-        ui.horizontal(|ui| {
-            ui.label("Custom Encode Options:");
-            crate::theme::text_input(ui, &mut self.splitter_custom_encode);
+        theme::field(ui, "Other sizes", |ui| {
+            theme::checkbox(
+                ui,
+                &mut self.splitter_force,
+                "Process videos that are not 1920×1080",
+            );
         });
-
-        // Force option
-        ui.checkbox(
-            &mut self.splitter_force,
-            "Force (process even if video dimensions are not 1920x1080)",
-        );
+        theme::field(ui, "Encode options", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.splitter_custom_encode)
+                    .margin(egui::vec2(10.0, 7.0))
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("Advanced, e.g. -c:v libx264 -crf 20")
+                    .desired_width(f32::INFINITY),
+            );
+        });
     }
 
     fn merger_settings_ui(&mut self, ui: &mut Ui) {
-        // Audio file
-        ui.horizontal(|ui| {
-            ui.label("Audio File:");
-            crate::theme::text_input(ui, &mut self.merger_audio_file);
-            if ui.button("Browse").clicked() {
+        theme::field(ui, "Audio file", |ui| {
+            if theme::path_input(
+                ui,
+                &mut self.merger_audio_file,
+                "AAC, MP3, WAV, M4A, FLAC or OGG",
+            ) {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Audio Files", &["mp3", "aac", "wav", "m4a", "flac", "ogg"])
                     .pick_file()
@@ -661,27 +658,31 @@ impl BatchTab {
                 }
             }
         });
-
-        // Output directory
-        ui.horizontal(|ui| {
-            ui.label("Output Directory:");
-            crate::theme::text_input(ui, &mut self.merger_output_dir);
-            if ui.button("Browse").clicked() {
+        theme::field(ui, "Output folder", |ui| {
+            if theme::path_input(
+                ui,
+                &mut self.merger_output_dir,
+                "Folder for the merged videos",
+            ) {
                 if let Some(path) = rfd::FileDialog::new().pick_folder() {
                     self.merger_output_dir = path.to_string_lossy().to_string();
                 }
             }
         });
-
-        // Options
-        ui.checkbox(
-            &mut self.merger_shortest,
-            "Use -shortest flag (end when shortest input stream ends)",
-        );
-        ui.checkbox(
-            &mut self.merger_copy_codec,
-            "Copy codec without re-encoding (faster)",
-        );
+        theme::field(ui, "Length", |ui| {
+            theme::checkbox(
+                ui,
+                &mut self.merger_shortest,
+                "Stop when the shorter input ends",
+            );
+        });
+        theme::field(ui, "Speed", |ui| {
+            theme::checkbox(
+                ui,
+                &mut self.merger_copy_codec,
+                "Copy streams without re-encoding",
+            );
+        });
     }
 }
 

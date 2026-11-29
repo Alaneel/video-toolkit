@@ -1,8 +1,5 @@
 use crate::tabs::workflow_tab::{studio_for, Studio};
-use crate::theme::{
-    self, Icon, Tone, ACCENT, ACCENT_SOFT, DANGER, FAINT, LINE, LINE_STRONG, MUTED, SUCCESS,
-    SUNKEN, SURFACE, TEXT, TEXT_2,
-};
+use crate::theme::{self, Icon, Tone};
 use eframe::egui::{self, Color32, RichText, Ui};
 use file_conversion::{
     dependencies, output_requests, run_queue, CancelToken, ConversionRequest, DependencyStatus,
@@ -91,6 +88,8 @@ pub struct ConvertTab {
     cancel: Option<CancelToken>,
     dependency_status: Vec<DependencyStatus>,
     notice: Option<String>,
+    /// Set by ⌘K; the search field takes focus on the next frame.
+    focus_search: bool,
     status: Arc<Mutex<String>>,
     processing: Arc<Mutex<bool>>,
 }
@@ -119,6 +118,7 @@ impl ConvertTab {
             cancel: None,
             dependency_status: dependencies(),
             notice: None,
+            focus_search: false,
             status,
             processing,
         }
@@ -126,6 +126,29 @@ impl ConvertTab {
 
     pub fn is_running(&self) -> bool {
         self.receiver.is_some()
+    }
+
+    /// Add files or folders, e.g. dropped on another page or passed to `open`.
+    /// PDFs, subtitles and documents are routed to their File tools studio.
+    pub fn add_paths(&mut self, paths: Vec<PathBuf>) {
+        self.add_inputs(paths);
+    }
+
+    /// Focus the tool search on the next frame.
+    pub fn focus_search(&mut self) {
+        self.focus_search = true;
+    }
+
+    /// Start converting the selected files, as the Convert button does.
+    pub fn start(&mut self, ctx: egui::Context) {
+        if !self.inputs.is_empty() && !self.is_running() {
+            self.start_queue(ctx);
+        }
+    }
+
+    /// Open the system file picker, as the Add files button does.
+    pub fn pick_files(&mut self) {
+        self.choose_files();
     }
 
     pub fn take_workflow(&mut self) -> Option<(WorkflowKind, Vec<PathBuf>)> {
@@ -238,8 +261,8 @@ impl ConvertTab {
             let dropped = ui.ctx().input(|input| input.raw.dropped_files.clone());
             self.add_inputs(dropped.into_iter().filter_map(|file| file.path).collect());
         }
-        if available >= 900.0 {
-            let queue_width = 320.0;
+        if available >= 760.0 {
+            let queue_width = (available * 0.3).clamp(260.0, 320.0);
             let gap = 28.0;
             let workspace_width = available - queue_width - gap;
             ui.horizontal_top(|ui| {
@@ -285,7 +308,7 @@ impl ConvertTab {
                 ui.label(
                     RichText::new("Source")
                         .font(theme::semibold(15.0))
-                        .color(TEXT),
+                        .color(theme::text()),
                 );
                 ui.add_space((ui.available_width() - 254.0).max(0.0));
                 if theme::segmented(ui, 0, &["From files", "From a link"]) == Some(1) {
@@ -337,18 +360,14 @@ impl ConvertTab {
                 "Originals stay unchanged",
                 "Every output is verified",
             ] {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    theme::icon(ui, Icon::Check, 13.0, SUCCESS);
-                    ui.label(RichText::new(text).size(12.5).color(MUTED));
-                });
+                theme::icon_label(ui, Icon::Check, theme::success(), text);
             }
         });
         ui.add_space(8.0);
         ui.collapsing(
             RichText::new("Advanced settings")
                 .font(theme::semibold(13.0))
-                .color(TEXT_2),
+                .color(theme::text_2()),
             |ui| {
                 ui.add_enabled_ui(editable, |ui| {
                     theme::field(ui, "Output path", |ui| {
@@ -359,7 +378,7 @@ impl ConvertTab {
                 ui.label(
                     RichText::new("Local conversion tools")
                         .font(theme::semibold(13.0))
-                        .color(TEXT),
+                        .color(theme::text()),
                 );
                 for dependency in &self.dependency_status {
                     let location = dependency
@@ -371,7 +390,7 @@ impl ConvertTab {
                         egui::Label::new(
                             RichText::new(format!("{} · {}", dependency.name, location))
                                 .size(12.0)
-                                .color(MUTED),
+                                .color(theme::muted()),
                         )
                         .wrap(true),
                     );
@@ -394,20 +413,24 @@ impl ConvertTab {
             .data(|data| data.get_temp::<bool>(focused_id))
             .unwrap_or(false);
         let search = egui::Frame::none()
-            .fill(SURFACE)
+            .fill(theme::surface())
             .stroke(egui::Stroke::new(
                 1.0_f32,
-                if focused { ACCENT } else { LINE_STRONG },
+                if focused {
+                    theme::accent()
+                } else {
+                    theme::line_strong()
+                },
             ))
             .rounding(theme::RADIUS_LG)
             .inner_margin(egui::Margin::symmetric(14.0, 11.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    theme::icon(ui, Icon::Search, 17.0, MUTED);
+                    theme::icon(ui, Icon::Search, 17.0, theme::muted());
                     let width = (ui.available_width()
                         - if self.workflow_search.is_empty() {
-                            0.0
+                            60.0
                         } else {
                             64.0
                         })
@@ -419,11 +442,21 @@ impl ConvertTab {
                             .font(egui::FontId::proportional(15.0))
                             .hint_text(
                                 RichText::new("Try “merge PDFs”, “subtitles”, “HEIC to JPG”…")
-                                    .color(FAINT),
+                                    .color(theme::faint()),
                             ),
                     );
-                    if !self.workflow_search.is_empty() && ui.add(quiet_button("Clear")).clicked() {
-                        self.workflow_search.clear();
+                    if std::mem::take(&mut self.focus_search) {
+                        response.request_focus();
+                    }
+                    if !self.workflow_search.is_empty() {
+                        if ui.add(quiet_button("Clear")).clicked() {
+                            self.workflow_search.clear();
+                        }
+                    } else if !response.has_focus() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::kbd(ui, &theme::shortcut_label("K"))
+                                .on_hover_text("Search tools");
+                        });
                     }
                     response.has_focus()
                 })
@@ -451,7 +484,7 @@ impl ConvertTab {
                     egui::pos2(rect.center().x, rect.top() + 7.0),
                     egui::pos2(rect.center().x, rect.bottom() - 7.0),
                 ],
-                egui::Stroke::new(1.0_f32, LINE),
+                egui::Stroke::new(1.0_f32, theme::line()),
             );
             for studio in [Studio::Pdf, Studio::Subtitles, Studio::Documents] {
                 if theme::chip(ui, studio.title(), false, Some(studio.color()))
@@ -466,7 +499,7 @@ impl ConvertTab {
         ui.label(
             RichText::new("Quick start")
                 .font(theme::semibold(15.0))
-                .color(TEXT),
+                .color(theme::text()),
         );
         ui.add_space(4.0);
         let search = self.workflow_search.trim().to_lowercase();
@@ -480,9 +513,9 @@ impl ConvertTab {
                 continue;
             }
             let (icon, hue) = match workflow.category {
-                MediaFilter::Audio => (Icon::Audio, theme::HUE_AUDIO),
-                MediaFilter::Image => (Icon::Image, theme::HUE_IMAGE),
-                _ => (Icon::Video, theme::HUE_VIDEO),
+                MediaFilter::Audio => (Icon::Audio, theme::hue_audio()),
+                MediaFilter::Image => (Icon::Image, theme::hue_image()),
+                _ => (Icon::Video, theme::hue_video()),
             };
             cards.push((
                 icon,
@@ -520,7 +553,10 @@ impl ConvertTab {
             );
             return;
         }
-        let columns = if ui.available_width() > 640.0 { 4 } else { 2 };
+        // About 240 px per card keeps titles and details on one line each.
+        let columns = ((ui.available_width() + 8.0) / 240.0)
+            .floor()
+            .clamp(1.0, 4.0) as usize;
         let mut navigate = None;
         for row in cards.chunks(columns) {
             ui.columns(columns, |cols| {
@@ -552,13 +588,24 @@ impl ConvertTab {
         painter.rect_filled(
             rect,
             theme::RADIUS_LG,
-            if hovered { ACCENT_SOFT } else { SUNKEN },
+            if hovered {
+                theme::accent_soft()
+            } else {
+                theme::sunken()
+            },
         );
         theme::dashed_rect(
             painter,
             rect.shrink(0.5),
             theme::RADIUS_LG,
-            egui::Stroke::new(1.2_f32, if hovered { ACCENT } else { LINE_STRONG }),
+            egui::Stroke::new(
+                1.2_f32,
+                if hovered {
+                    theme::accent()
+                } else {
+                    theme::line_strong()
+                },
+            ),
         );
         draw_drop_art(painter, egui::pos2(rect.center().x, rect.top() + 54.0));
         painter.text(
@@ -570,14 +617,14 @@ impl ConvertTab {
                 "Drop files or folders here"
             },
             theme::semibold(17.0),
-            TEXT,
+            theme::text(),
         );
         painter.text(
             egui::pos2(rect.center().x, rect.top() + 128.0),
             egui::Align2::CENTER_CENTER,
             "Video, audio and images — one file or a whole folder.",
             egui::FontId::proportional(13.0),
-            MUTED,
+            theme::muted(),
         );
         let button_y = rect.top() + 176.0;
         if ui
@@ -609,7 +656,7 @@ impl ConvertTab {
             egui::Align2::CENTER_CENTER,
             "MP4 · MOV · MKV · MP3 · WAV · JPG · PNG · HEIC · WEBP",
             theme::semibold(10.5),
-            FAINT,
+            theme::faint(),
         );
         ui.advance_cursor_after_rect(rect);
     }
@@ -621,7 +668,7 @@ impl ConvertTab {
                 ui.label(
                     RichText::new("Your files")
                         .font(theme::semibold(14.0))
-                        .color(TEXT),
+                        .color(theme::text()),
                 );
                 theme::badge(ui, &self.inputs.len().to_string(), Tone::Accent);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -638,56 +685,19 @@ impl ConvertTab {
             });
             ui.add_space(6.0);
             let mut remove = None;
+            let rows = self.inputs.len().min(4) as f32;
             egui::ScrollArea::vertical()
                 .id_source("conversion_inputs")
-                .max_height(204.0)
-                .show_rows(ui, 52.0, self.inputs.len(), |ui, rows| {
+                // Explicit: the page column is laid out with no fixed height,
+                // so the list must not size itself from the space left over.
+                .max_height(rows * (FILE_ROW_HEIGHT + 6.0))
+                .min_scrolled_height(rows * (FILE_ROW_HEIGHT + 6.0))
+                .show_rows(ui, FILE_ROW_HEIGHT, self.inputs.len(), |ui, rows| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     for index in rows {
-                        let path = &self.inputs[index];
-                        egui::Frame::none()
-                            .fill(SUNKEN)
-                            .rounding(theme::RADIUS)
-                            .inner_margin(egui::Margin::symmetric(10.0, 7.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    file_icon(ui, path, 32.0);
-                                    let name_width = (ui.available_width() - 40.0).max(80.0);
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(name_width, 32.0),
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.y = 0.0;
-                                            ui.set_width(name_width);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(file_name(path))
-                                                        .font(theme::semibold(13.0))
-                                                        .color(TEXT),
-                                                )
-                                                .truncate(true),
-                                            )
-                                            .on_hover_text(path.display().to_string());
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} · {}",
-                                                    extension_label(path),
-                                                    human_size(path)
-                                                ))
-                                                .size(11.5)
-                                                .color(MUTED),
-                                            );
-                                        },
-                                    );
-                                    if ui
-                                        .add(theme::ghost_button("✕"))
-                                        .on_hover_text("Remove file")
-                                        .clicked()
-                                    {
-                                        remove = Some(index);
-                                    }
-                                });
-                            });
-                        ui.add_space(4.0);
+                        if file_row(ui, &self.inputs[index]) {
+                            remove = Some(index);
+                        }
                     }
                 });
             if let Some(index) = remove {
@@ -704,7 +714,7 @@ impl ConvertTab {
                 ui.label(
                     RichText::new("Convert to")
                         .font(theme::semibold(14.0))
-                        .color(TEXT),
+                        .color(theme::text()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     egui::ComboBox::from_id_source("conversion_target_format")
@@ -712,7 +722,7 @@ impl ConvertTab {
                         .selected_text(
                             RichText::new(self.format.to_string().to_uppercase())
                                 .font(theme::semibold(13.5))
-                                .color(ACCENT),
+                                .color(theme::accent()),
                         )
                         .show_ui(ui, |ui| {
                             for format in TargetFormat::all() {
@@ -732,7 +742,7 @@ impl ConvertTab {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                theme::icon(ui, Icon::Folder, 17.0, MUTED);
+                theme::icon(ui, Icon::Folder, 17.0, theme::muted());
                 let directory = PathBuf::from(&self.output_directory);
                 let short_name = file_name(&directory);
                 let label_width = (ui.available_width() - 84.0).max(60.0);
@@ -742,8 +752,10 @@ impl ConvertTab {
                     |ui| {
                         ui.set_width(label_width);
                         ui.add(
-                            egui::Label::new(RichText::new(short_name).size(13.5).color(TEXT))
-                                .truncate(true),
+                            egui::Label::new(
+                                RichText::new(short_name).size(13.5).color(theme::text()),
+                            )
+                            .truncate(true),
                         )
                         .on_hover_text(&self.output_directory);
                     },
@@ -937,8 +949,8 @@ impl ConvertTab {
         let running = self.is_running();
         let mut open_error = None;
         egui::Frame::none()
-            .fill(SUNKEN)
-            .stroke(egui::Stroke::new(1.0_f32, LINE))
+            .fill(theme::sunken())
+            .stroke(egui::Stroke::new(1.0_f32, theme::line()))
             .rounding(theme::RADIUS_LG)
             .inner_margin(18.0)
             .show(ui, |ui| {
@@ -946,7 +958,7 @@ impl ConvertTab {
                 ui.set_min_height(560.0);
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Queue").font(theme::semibold(15.0)).color(TEXT));
+                    ui.label(RichText::new("Queue").font(theme::semibold(15.0)).color(theme::text()));
                     if !self.queue.is_empty() {
                         theme::badge(ui, &self.queue.len().to_string(), Tone::Neutral);
                     }
@@ -970,9 +982,9 @@ impl ConvertTab {
                     let completed = self.queue.iter().filter(|entry| matches!(entry.state, JobState::Completed)).count();
                     let fraction = completed as f32 / self.queue.len().max(1) as f32;
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{completed} of {} complete", self.queue.len())).size(12.0).color(MUTED));
+                        ui.label(RichText::new(format!("{completed} of {} complete", self.queue.len())).size(12.0).color(theme::muted()));
                     });
-                    ui.add(egui::ProgressBar::new(fraction).desired_height(4.0).fill(ACCENT));
+                    ui.add(egui::ProgressBar::new(fraction).desired_height(4.0).fill(theme::accent()));
                     ui.add_space(6.0);
                     if running {
                         let cancelling = self.cancel.as_ref().map(CancelToken::is_cancelled).unwrap_or(false);
@@ -986,6 +998,7 @@ impl ConvertTab {
                     egui::ScrollArea::vertical()
                         .id_source("conversion_queue_cards")
                         .max_height(480.0)
+                        .min_scrolled_height(480.0)
                         .show(ui, |ui| {
                             for (index, entry) in self.queue.iter().enumerate() {
                                 ui.push_id(index, |ui| {
@@ -1000,10 +1013,10 @@ impl ConvertTab {
                                                 ui.allocate_ui_with_layout(egui::vec2(width, 30.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                                                     ui.spacing_mut().item_spacing.y = 0.0;
                                                     ui.set_width(width);
-                                                    ui.add(egui::Label::new(RichText::new(file_name(&entry.input)).font(theme::semibold(12.5)).color(TEXT)).truncate(true))
+                                                    ui.add(egui::Label::new(RichText::new(file_name(&entry.input)).font(theme::semibold(12.5)).color(theme::text())).truncate(true))
                                                         .on_hover_text(entry.input.display().to_string());
                                                     ui.label(RichText::new(format!("{} → {}", extension_label(&entry.input), extension_label(&entry.output)))
-                                                        .size(11.0).color(MUTED));
+                                                        .size(11.0).color(theme::muted()));
                                                 });
                                             });
                                             ui.add_space(2.0);
@@ -1022,16 +1035,16 @@ impl ConvertTab {
                                             if matches!(entry.state, JobState::Running | JobState::Validating) {
                                                 ui.add(egui::ProgressBar::new(entry.progress)
                                                     .desired_height(4.0)
-                                                    .fill(ACCENT)
+                                                    .fill(theme::accent())
                                                     .animate(true));
                                             }
                                             if matches!(entry.state, JobState::Failed) && !entry.message.is_empty() {
                                                 let summary = shorten(&entry.message, 120);
-                                                ui.add(egui::Label::new(RichText::new(summary).size(11.5).color(DANGER)).wrap(true))
+                                                ui.add(egui::Label::new(RichText::new(summary).size(11.5).color(theme::danger())).wrap(true))
                                                     .on_hover_text(&entry.message);
                                             }
                                             if matches!(entry.state, JobState::Completed) {
-                                                ui.add(egui::Label::new(RichText::new(file_name(&entry.output)).size(11.5).color(MUTED)).truncate(true))
+                                                ui.add(egui::Label::new(RichText::new(file_name(&entry.output)).size(11.5).color(theme::muted())).truncate(true))
                                                     .on_hover_text(format!("Verified output: {}", entry.output.display()));
                                                 ui.horizontal(|ui| {
                                                     if ui.add(quiet_button("Show in folder")).clicked() {
@@ -1053,11 +1066,7 @@ impl ConvertTab {
                         });
                 }
                 ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    theme::icon(ui, Icon::Shield, 14.0, SUCCESS);
-                    ui.label(RichText::new("Outputs are verified before they're marked ready").size(11.5).color(MUTED));
-                });
+                theme::icon_label(ui, Icon::Shield, theme::success(), "Verified before marked ready");
             });
         if open_error.is_some() {
             self.notice = open_error;
@@ -1146,11 +1155,17 @@ fn quick_card(
         .data(|data| data.get_temp::<bool>(id))
         .unwrap_or(false);
     let (fill, stroke) = if selected {
-        (SURFACE, egui::Stroke::new(1.5_f32, ACCENT))
+        (
+            theme::surface(),
+            egui::Stroke::new(1.5_f32, theme::accent()),
+        )
     } else if hovered {
-        (SUNKEN, egui::Stroke::new(1.0_f32, LINE_STRONG))
+        (
+            theme::sunken(),
+            egui::Stroke::new(1.0_f32, theme::line_strong()),
+        )
     } else {
-        (SURFACE, egui::Stroke::new(1.0_f32, LINE))
+        (theme::surface(), egui::Stroke::new(1.0_f32, theme::line()))
     };
     let response = egui::Frame::none()
         .fill(fill)
@@ -1171,18 +1186,22 @@ fn quick_card(
                         ui.set_width(width);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(title).font(theme::semibold(13.5)).color(TEXT),
+                                RichText::new(title)
+                                    .font(theme::semibold(13.5))
+                                    .color(theme::text()),
                             )
                             .truncate(true),
                         );
                         ui.add(
-                            egui::Label::new(RichText::new(detail).size(12.0).color(MUTED))
-                                .truncate(true),
+                            egui::Label::new(
+                                RichText::new(detail).size(12.0).color(theme::muted()),
+                            )
+                            .truncate(true),
                         );
                     },
                 );
                 if selected {
-                    theme::icon(ui, Icon::Check, 14.0, ACCENT);
+                    theme::icon(ui, Icon::Check, 14.0, theme::accent());
                 }
             });
         })
@@ -1222,26 +1241,89 @@ fn human_size(path: &Path) -> String {
     }
 }
 
-fn file_icon(ui: &mut Ui, path: &Path, size: f32) {
+fn file_kind(path: &Path) -> (Icon, Color32) {
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let (icon, color) = if [
+    if [
         "png", "jpg", "jpeg", "webp", "tif", "tiff", "gif", "bmp", "heic", "heif",
     ]
     .contains(&extension.as_str())
     {
-        (Icon::Image, theme::HUE_IMAGE)
+        (Icon::Image, theme::hue_image())
     } else if ["mp3", "m4a", "aac", "wav", "flac", "ogg", "aif", "aiff"]
         .contains(&extension.as_str())
     {
-        (Icon::Audio, theme::HUE_AUDIO)
+        (Icon::Audio, theme::hue_audio())
     } else {
-        (Icon::Video, theme::HUE_VIDEO)
-    };
+        (Icon::Video, theme::hue_video())
+    }
+}
+
+fn file_icon(ui: &mut Ui, path: &Path, size: f32) {
+    let (icon, color) = file_kind(path);
     theme::icon_tile(ui, icon, color, size);
+}
+
+/// Height of one row in the selected-files list (`show_rows` relies on it).
+const FILE_ROW_HEIGHT: f32 = 52.0;
+
+/// One selected input: type tile, name, size and a remove button.
+/// Returns true when the row asks to be removed.
+fn file_row(ui: &mut Ui, path: &Path) -> bool {
+    let width = ui.available_width();
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, FILE_ROW_HEIGHT), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        theme::RADIUS,
+        if response.hovered() {
+            theme::hover()
+        } else {
+            theme::sunken()
+        },
+    );
+    let (icon, hue) = file_kind(path);
+    let tile = egui::Rect::from_min_size(
+        rect.min + egui::vec2(10.0, (FILE_ROW_HEIGHT - 32.0) / 2.0),
+        egui::vec2(32.0, 32.0),
+    );
+    theme::paint_icon_tile(painter, tile, icon, hue);
+    let text = egui::Rect::from_min_max(
+        egui::pos2(tile.right() + 10.0, rect.top() + 8.0),
+        egui::pos2(rect.right() - 46.0, rect.bottom() - 6.0),
+    );
+    // Child layouts place widgets inside the row without moving the list's
+    // cursor (`ui.put` would), and get per-file ids.
+    let mut labels =
+        ui.child_ui_with_id_source(text, egui::Layout::top_down(egui::Align::Min), (path, 0));
+    labels.spacing_mut().item_spacing.y = 1.0;
+    labels
+        .add(
+            egui::Label::new(
+                RichText::new(file_name(path))
+                    .font(theme::semibold(13.0))
+                    .color(theme::text()),
+            )
+            .truncate(true),
+        )
+        .on_hover_text(path.display().to_string());
+    labels.label(
+        RichText::new(format!("{} · {}", extension_label(path), human_size(path)))
+            .size(11.5)
+            .color(theme::muted()),
+    );
+    let button = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 24.0, rect.center().y),
+        egui::vec2(28.0, 28.0),
+    );
+    ui.child_ui_with_id_source(button, egui::Layout::top_down(egui::Align::Min), (path, 1))
+        .add(theme::IconButton::new(Icon::Close))
+        .on_hover_text("Remove from the list")
+        .clicked()
 }
 
 fn shorten(text: &str, max_chars: usize) -> String {
@@ -1254,14 +1336,19 @@ fn shorten(text: &str, max_chars: usize) -> String {
 
 fn draw_drop_art(painter: &egui::Painter, center: egui::Pos2) {
     for (offset, lift, kind, color) in [
-        (-46.0, 6.0, Icon::Video, theme::HUE_VIDEO),
-        (0.0, 0.0, Icon::Image, theme::HUE_IMAGE),
-        (46.0, 6.0, Icon::Audio, theme::HUE_AUDIO),
+        (-46.0, 6.0, Icon::Video, theme::hue_video()),
+        (0.0, 0.0, Icon::Image, theme::hue_image()),
+        (46.0, 6.0, Icon::Audio, theme::hue_audio()),
     ] {
         let tile =
             egui::Rect::from_center_size(center + egui::vec2(offset, lift), egui::vec2(40.0, 40.0));
         theme::paint_shadow(painter, tile, 11.0);
-        painter.rect(tile, 11.0, SURFACE, egui::Stroke::new(1.0_f32, LINE));
+        painter.rect(
+            tile,
+            11.0,
+            theme::surface(),
+            egui::Stroke::new(1.0_f32, theme::line()),
+        );
         theme::paint_icon(painter, tile.shrink(11.0), kind, color);
     }
 }
