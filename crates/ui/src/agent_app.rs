@@ -343,15 +343,22 @@ impl VideoAgentApp {
         let Some(path) = self.task_dir.clone() else {
             return;
         };
-        self.start_job("Opening source preview", move |cancel| {
+        // Preview the draft as it stands, saved or not: the render uses the
+        // same framing, captions, audio and encoder as export.
+        let (audio, output) = self
+            .draft
+            .as_ref()
+            .map(|plan| (plan.audio_policy, plan.output.clone()))
+            .unwrap_or((AudioPolicy::PreserveWithSilence, Default::default()));
+        self.start_job("Rendering the clip as it will export", move |cancel| {
             let workspace =
                 Workspace::open_with_cancel(&path, &cancel).map_err(|e| e.to_string())?;
             workspace
-                .spawn_preview_with_cancel(&clip, &cancel)
+                .spawn_draft_preview(&clip, audio, &output, &cancel)
                 .map(|child| {
                     JobResult::Player(
                         child,
-                        "Playing the source interval in ffplay, including its original audio."
+                        "Playing the clip exactly as it will export: framing, captions and audio."
                             .into(),
                     )
                 })
@@ -1131,7 +1138,7 @@ impl VideoAgentApp {
         let Some(task) = self.task.clone() else {
             return;
         };
-        title(ui, "Your cut. Your decision.", "Play the original intervals, adjust boundaries and order, then confirm this exact saved revision.");
+        title(ui, "Your cut. Your decision.", "Play each clip as it will export, adjust boundaries, order, framing and captions, then confirm this exact saved revision.");
         let Some(mut plan) = self.draft.clone() else {
             ui.label("There is no edit plan yet. Generate observations and ask the model to select, or explicitly create a manual draft.");
             if ui.button("Go to observed frames").clicked() {
@@ -1191,7 +1198,7 @@ impl VideoAgentApp {
                             ui.label(RichText::new("HUMAN EDIT").small().color(theme::warning()));
                         }
                         if ui
-                            .add_enabled(self.can_run_task(), egui::Button::new("Play interval"))
+                            .add_enabled(self.can_run_task(), egui::Button::new("Play clip"))
                             .clicked()
                         {
                             play = Some(clip.clone());
@@ -1333,7 +1340,11 @@ impl VideoAgentApp {
                         .changed();
             });
         });
-        ui.label(RichText::new("Audio is not analyzed by the vision model. Export normalizes to AAC stereo when keeping audio and inserts silence where a source has none. Playback previews use each source's original audio.").small().color(theme::muted()));
+        ui.label(RichText::new("Audio is not analyzed by the vision model. Export normalizes to AAC stereo when keeping audio and inserts silence where a source has none.").small().color(theme::muted()));
+        ui.add_space(6.0);
+        ui.add_enabled_ui(self.can_run_task(), |ui| {
+            changed |= self.output_settings(ui, &task, &mut plan);
+        });
         self.source_preview(ui, &task, &mut plan, &mut changed);
         if changed {
             self.dirty = true;
@@ -1438,6 +1449,100 @@ impl VideoAgentApp {
             ui.label(RichText::new("Export writes a separate MP4, checks duration/streams and decodes it before reporting success. Original media is read-only; existing output is not silently overwritten.").small().color(theme::muted()));
         });
         self.audit_trail(ui, &task);
+    }
+
+    /// Frame, fit and captions for the deliverable. They are part of the
+    /// plan, so changing them needs a new confirmation, and clip previews
+    /// render them exactly as export will.
+    fn output_settings(&mut self, ui: &mut egui::Ui, task: &Task, plan: &mut EditPlan) -> bool {
+        use video_agent::render::{parse_captions, CaptionTrack, Fit, Frame};
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Frame");
+            for frame in Frame::ALL {
+                changed |=
+                    theme::radio_value(ui, &mut plan.output.frame, frame, frame.label()).changed();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Fit");
+            for fit in Fit::ALL {
+                changed |= theme::radio_value(ui, &mut plan.output.fit, fit, fit.label()).changed();
+            }
+        });
+        for asset in &task.assets {
+            let name = asset
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| asset.id.clone());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Captions for {name}"));
+                if let Some(index) = plan
+                    .output
+                    .captions
+                    .iter()
+                    .position(|t| t.source_id == asset.id)
+                {
+                    let track = &plan.output.captions[index];
+                    ui.label(
+                        RichText::new(format!("{} · {} captions", track.label, track.lines.len()))
+                            .color(theme::muted()),
+                    );
+                    if ui.small_button("Remove").clicked() {
+                        plan.output.captions.remove(index);
+                        changed = true;
+                    }
+                } else if ui.small_button("Add subtitle file…").clicked() {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .add_filter("Subtitles", &["srt", "vtt"])
+                        .pick_file()
+                    {
+                        let label = file
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        // Bounded read: subtitle files are text, and a cut
+                        // of at most 10,000 captions fits well within 8 MB.
+                        let read = std::fs::metadata(&file)
+                            .map_err(|e| e.to_string())
+                            .and_then(|meta| {
+                                if meta.len() > 8 * 1024 * 1024 {
+                                    Err("Subtitle file is larger than 8 MB".into())
+                                } else {
+                                    std::fs::read(&file).map_err(|e| e.to_string())
+                                }
+                            })
+                            .and_then(|bytes| {
+                                String::from_utf8(bytes)
+                                    .map_err(|_| "Subtitle file is not UTF-8 text".to_string())
+                            })
+                            .and_then(|text| parse_captions(&text).map_err(|e| e.to_string()));
+                        match read {
+                            Ok(lines) => {
+                                plan.output.captions.push(CaptionTrack {
+                                    source_id: asset.id.clone(),
+                                    label: label.chars().take(200).collect(),
+                                    lines,
+                                });
+                                changed = true;
+                            }
+                            Err(error) => {
+                                self.error = Some(format!("Could not use {label}: {error}"))
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        ui.label(
+            RichText::new(
+                "Captions are burned into the picture with the bundled DM Sans font; other scripts fall back to system fonts. Clip previews render framing, captions and audio exactly as export does.",
+            )
+            .small()
+            .color(theme::muted()),
+        );
+        changed
     }
 
     fn source_preview(
@@ -2249,6 +2354,7 @@ mod tests {
                 clips: Vec::new(),
                 summary: "Unit test".into(),
                 audio_policy: AudioPolicy::Mute,
+                output: Default::default(),
             }),
             approval: None,
             status: TaskStatus::Review,

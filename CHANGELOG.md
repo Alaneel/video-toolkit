@@ -4,6 +4,13 @@ All notable changes to Video Toolkit are documented here. The project follows [S
 
 ## [Unreleased]
 
+### Video Agent output formats
+
+- Export to a 640×360 draft (default, unchanged), 1920×1080, vertical 1080×1920 or square 1080×1080, with bars, a centre crop or a blurred fill.
+- Burn in captions from a SubRip or WebVTT file per source. They use libass and the bundled DM Sans Bold, are sized to the canvas, and sit higher on vertical video.
+- Framing and captions are part of the edit plan, so they are covered by approval. Plans with the default output keep their digests, approvals and cached shards. Shards and finished files are checked for the canvas size.
+- Clip previews now render the clip through the export pipeline and play the result, including unsaved draft settings. The preview is byte-identical to the exported clip and frame-accurate; seeking in the source started at the previous keyframe.
+
 ### Reliability hardening
 
 - Patch dependency advisories: `pypdf` 6.21.4 and `soupsieve` 4.0.0 in the workflow runtime; `bytes` 1.12.2, `rand` 0.8.8, and `reqwest` 0.12 for the Video Agent client (`rustls` 0.23.46, `rustls-webpki` 0.103.17). `webpki-roots` is now CDLA-Permissive-2.0.

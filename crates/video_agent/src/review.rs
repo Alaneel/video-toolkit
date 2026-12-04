@@ -606,6 +606,7 @@ mod tests {
             }],
             summary: "No real semantic evaluation".into(),
             audio_policy: AudioPolicy::PreserveWithSilence,
+            output: Default::default(),
         };
         let plan_digest = media::digest(
             &serde_json::to_vec(&(

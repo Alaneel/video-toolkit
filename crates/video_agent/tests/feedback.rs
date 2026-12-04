@@ -73,6 +73,7 @@ fn manual_plan(task: &Task, intervals: &[(usize, u64, u64)]) -> EditPlan {
             .collect(),
         summary: "MANUAL synthetic objective-feedback test".into(),
         audio_policy: AudioPolicy::PreserveWithSilence,
+        output: Default::default(),
     }
 }
 
@@ -187,6 +188,7 @@ fn iteration_candidate_queue_cannot_exceed_the_remaining_attempts() {
         clips: vec![],
         summary: "Not rendered; checks the candidate queue contract only".into(),
         audio_policy: AudioPolicy::Mute,
+        output: Default::default(),
     };
     for (maximum, candidates) in [
         (1, vec![candidate.clone()]),

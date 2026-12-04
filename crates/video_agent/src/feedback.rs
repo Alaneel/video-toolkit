@@ -513,18 +513,21 @@ fn render(
             .iter()
             .find(|a| a.id == clip.source_id)
             .ok_or_else(|| invalid("Unknown preview source"))?;
-        let key = media::digest(&serde_json::to_vec(&(
+        let key = crate::render::shard_key(
             &asset.sha256,
             clip.start_ms,
             clip.end_ms,
             plan.audio_policy,
-        ))?);
+            &plan.output,
+            &asset.id,
+        )?;
         let path = temporary.path().join(format!("{key}.mp4"));
         if !path.exists() {
             media::shard(
                 asset,
                 clip,
                 plan.audio_policy,
+                &plan.output,
                 &path,
                 cancel,
                 clock.timeout(task.limits.process_timeout_secs)?,
@@ -875,6 +878,7 @@ mod tests {
                 }],
                 summary: "MANUAL metadata fixture, not rendered".into(),
                 audio_policy: AudioPolicy::Mute,
+                output: Default::default(),
             }),
             approval: None,
             status: TaskStatus::Review,
