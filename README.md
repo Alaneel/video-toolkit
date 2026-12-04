@@ -19,7 +19,7 @@
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/convert-dark.png">
-  <img src="assets/readme/convert-light.png" alt="The Convert page after converting three videos to MP4: thumbnails with resolution and duration, every job verified in the queue with its size change (43.3 MB to 2.2 MB in total), and a notification offering Show in Finder" width="100%">
+  <img src="assets/readme/convert-light.png" alt="The Convert page after converting three videos to MP4: each file row shows its verified output and size change, and the inspector holds the format tiles, destination and a result card (43.3 MB to 2.2 MB in total, verified)" width="100%">
 </picture>
 </p>
 
@@ -43,23 +43,23 @@ One native Rust app, one CLI and one MCP server, sharing the same typed workflow
     <td width="50%">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/palette-dark.png">
-  <img src="assets/readme/palette-light.png" alt="The command palette searching for image: matching file tools and output formats with the matched letters highlighted">
+  <img src="assets/readme/palette-light.png" alt="The command palette searching for image: matching tools and output formats with the matched letters highlighted">
 </picture>
 <br><sub><b>Command palette</b> — <kbd>⌘K</kbd> to any page, format, tool or action.</sub></td>
     <td width="50%">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/tools-dark.png">
-  <img src="assets/readme/tools-light.png" alt="File tools: the PDF studio with tool picker, drop zone, options and output">
+  <img src="assets/readme/tools-light.png" alt="The Tools library: five video editors and four file studios as cards, with a search shortcut">
 </picture>
-<br><sub><b>File tools</b> — PDF, subtitle, document and download studios with a shared queue.</sub></td>
+<br><sub><b>Tools</b> — video editors and PDF, subtitle, document and download studios in one library.</sub></td>
   </tr>
   <tr>
     <td width="50%">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/editors-dark.png">
-  <img src="assets/readme/editors-light.png" alt="Editors gallery with media and document tool cards">
+  <img src="assets/readme/editors-light.png" alt="The Split video editor: a 1920×1080 source with its five slices marked, and format, prefix and destination in the inspector">
 </picture>
-<br><sub><b>Editors</b> — focused tools for cutting, looping and combining media.</sub></td>
+<br><sub><b>Editors</b> — one frame for clip, GIF, transparency, split and merge: source on the left, settings and the action on the right.</sub></td>
     <td width="50%">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/agent-review-dark.png">
@@ -91,10 +91,10 @@ In the desktop, drop files anywhere, or press <kbd>⌘K</kbd> to jump to any pag
 | Action | macOS | Windows and Linux |
 | --- | --- | --- |
 | Command palette: pages, formats, file tools, editors and actions | <kbd>⌘K</kbd> | <kbd>Ctrl</kbd>+<kbd>K</kbd> |
-| Search the Convert tools | <kbd>/</kbd> | <kbd>/</kbd> |
+| Open the command palette from anywhere outside a text field | <kbd>/</kbd> | <kbd>/</kbd> |
 | Add files | <kbd>⌘O</kbd> | <kbd>Ctrl</kbd>+<kbd>O</kbd> |
 | Start converting (Convert page) | <kbd>⌘↵</kbd> | <kbd>Ctrl</kbd>+<kbd>Enter</kbd> |
-| Convert, File tools, Editors, Video Agent, Batches, Profiles, Plugins | <kbd>⌘1</kbd>–<kbd>⌘7</kbd> | <kbd>Ctrl</kbd>+<kbd>1</kbd>–<kbd>7</kbd> |
+| Convert, Tools, Video Agent, Batches, Profiles, Plugins | <kbd>⌘1</kbd>–<kbd>⌘6</kbd> | <kbd>Ctrl</kbd>+<kbd>1</kbd>–<kbd>6</kbd> |
 | In the palette: move, open, close | <kbd>↑</kbd> <kbd>↓</kbd> or <kbd>Tab</kbd>, <kbd>↵</kbd>, <kbd>esc</kbd> | same |
 
 The palette matches words in any order ("pdf merge" finds Merge PDFs) and lists recent commands first. On Windows and Linux <kbd>Ctrl</kbd>+<kbd>K</kbd> waits until no text field is focused, where it edits text.
@@ -123,7 +123,7 @@ The palette matches words in any order ("pdf merge" finds Merge PDFs) and lists 
 <details>
 <summary><b>What the desktop does, and its limits</b></summary>
 
-The desktop groups Convert, File tools, Editors and the Video Agent in one sidebar, with a file/folder drop zone, searchable presets and a separate queue. PDF, Subtitles, Documents and Downloads each have a parameter studio, background batch execution, per-job errors, cancellation and verified output links. Temporary files are cleaned on failure or cancellation; existing destinations are never overwritten. Media outputs are fully decoded, PDF page counts/structure are checked, and document containers are reopened before publication. A direct download preserves the downloaded bytes. Queues are currently sequential and in memory.
+The desktop groups Convert, Tools (the media editors plus the PDF, subtitle, document and download studios) and the Video Agent in one sidebar, with a file/folder drop zone, searchable presets and a separate queue. PDF, Subtitles, Documents and Downloads each have a parameter studio, background batch execution, per-job errors, cancellation and verified output links. Temporary files are cleaned on failure or cancellation; existing destinations are never overwritten. Media outputs are fully decoded, PDF page counts/structure are checked, and document containers are reopened before publication. A direct download preserves the downloaded bytes. Queues are currently sequential and in memory.
 
 Document conversion preserves semantic text, headings, tables and supported local raster images, rather than original pagination or complex Word styling. Searchable PDF text can become Word/Markdown/HTML/EPUB; scanned PDFs need OCR elsewhere. Subtitle styles and animation become plain timed text. General natural-language file planning remains a future extension.
 

@@ -1,11 +1,11 @@
 use crate::preview::{self, Preview, Previews};
-use crate::tabs::workflow_tab::{studio_for, Studio};
-use crate::theme::{self, Icon, Tone};
+use crate::tabs::workflow_tab::studio_for;
+use crate::theme::{self, Icon};
 use crate::{os, toast};
 use eframe::egui::{self, Color32, RichText, Ui};
 use file_conversion::{
-    dependencies, output_requests, run_queue, CancelToken, ConversionRequest, DependencyStatus,
-    JobState, QueueEvent, QueueReport, TargetFormat,
+    output_requests, run_queue, CancelToken, ConversionRequest, JobState, QueueEvent, QueueReport,
+    TargetFormat,
 };
 use file_workflows::WorkflowKind;
 use std::path::{Path, PathBuf};
@@ -14,53 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Icon, hue, title, detail, and what picking the card does.
-type QuickCard<'a> = (
-    Icon,
-    Color32,
-    &'a str,
-    &'a str,
-    Option<TargetFormat>,
-    Option<WorkflowKind>,
-);
-
 const MAX_INPUTS: usize = 1_000;
-
-#[derive(Clone, Copy, PartialEq)]
-enum MediaFilter {
-    All,
-    Video,
-    Audio,
-    Image,
-}
-
-struct Workflow {
-    title: &'static str,
-    detail: &'static str,
-    format: TargetFormat,
-    category: MediaFilter,
-}
-
-const WORKFLOWS: &[Workflow] = &[
-    Workflow {
-        title: "Convert video",
-        detail: "MP4, MKV, MOV and WebM",
-        format: TargetFormat::Mp4,
-        category: MediaFilter::Video,
-    },
-    Workflow {
-        title: "MP4 → MP3",
-        detail: "Keep just the sound from a video",
-        format: TargetFormat::Mp3,
-        category: MediaFilter::Audio,
-    },
-    Workflow {
-        title: "HEIC to JPG",
-        detail: "Convert iPhone photos to JPG",
-        format: TargetFormat::Jpg,
-        category: MediaFilter::Image,
-    },
-];
 
 struct QueueEntry {
     input: PathBuf,
@@ -85,17 +39,14 @@ pub struct ConvertTab {
     inputs: Vec<PathBuf>,
     output_directory: String,
     format: TargetFormat,
-    workflow_search: String,
-    media_filter: MediaFilter,
     workflow_navigation: Option<(WorkflowKind, Vec<PathBuf>)>,
     queue: Vec<QueueEntry>,
     receiver: Option<Receiver<WorkerMessage>>,
     worker: Option<thread::JoinHandle<()>>,
     cancel: Option<CancelToken>,
-    dependency_status: Vec<DependencyStatus>,
     notice: Option<String>,
-    /// Set by `/`; the search field takes focus on the next frame.
-    focus_search: bool,
+    /// Total size of `inputs`, cached until the list changes.
+    input_bytes: Option<u64>,
     previews: Previews,
     /// When the running queue started, for the time-left estimate.
     queue_started: Option<Instant>,
@@ -120,16 +71,13 @@ impl ConvertTab {
                 .to_string_lossy()
                 .into_owned(),
             format: TargetFormat::Mp4,
-            workflow_search: String::new(),
-            media_filter: MediaFilter::All,
             workflow_navigation: None,
             queue: Vec::new(),
             receiver: None,
             worker: None,
             cancel: None,
-            dependency_status: dependencies(),
             notice: None,
-            focus_search: false,
+            input_bytes: None,
             previews: Previews::default(),
             queue_started: None,
             queue_time: None,
@@ -143,14 +91,9 @@ impl ConvertTab {
     }
 
     /// Add files or folders, e.g. dropped on another page or passed to `open`.
-    /// PDFs, subtitles and documents are routed to their File tools studio.
+    /// PDFs, subtitles and documents are routed to their studio in Tools.
     pub fn add_paths(&mut self, paths: Vec<PathBuf>) {
         self.add_inputs(paths);
-    }
-
-    /// Focus the tool search on the next frame.
-    pub fn focus_search(&mut self) {
-        self.focus_search = true;
     }
 
     /// Start converting the selected files, as the Convert button does.
@@ -343,364 +286,131 @@ impl ConvertTab {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        egui::ScrollArea::vertical()
-            .id_source("conversion_page")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Frame::none()
-                    .inner_margin(egui::Margin {
-                        left: 40.0,
-                        right: 32.0,
-                        top: 32.0,
-                        bottom: 32.0,
-                    })
-                    .show(ui, |ui| self.page_ui(ui));
-            });
-    }
-
-    fn page_ui(&mut self, ui: &mut Ui) {
-        let available = ui.available_width();
         let editable = !self.is_running() && !*self.processing.lock().unwrap();
         if editable {
             let dropped = ui.ctx().input(|input| input.raw.dropped_files.clone());
             self.add_inputs(dropped.into_iter().filter_map(|file| file.path).collect());
         }
-        if available >= 760.0 {
-            let queue_width = (available * 0.3).clamp(260.0, 320.0);
-            let gap = 28.0;
-            let workspace_width = available - queue_width - gap;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(workspace_width, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.set_width(workspace_width);
-                        self.workspace_ui(ui, editable);
-                    },
-                );
-                ui.allocate_ui_with_layout(
-                    egui::vec2(queue_width, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.set_width(queue_width);
-                        self.queue_ui(ui);
-                    },
-                );
+        let full = ui.max_rect();
+        if self.inputs.is_empty() && self.queue.is_empty() {
+            egui::ScrollArea::vertical()
+                .id_source("conversion_start")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    page_frame().show(ui, |ui| self.start_page(ui, editable, full.height()));
+                });
+            return;
+        }
+        if full.width() >= 820.0 {
+            // Files on the left, an inspector pinned to the right edge: the
+            // format, destination and Convert button never scroll away.
+            let split = full.right() - theme::INSPECTOR_WIDTH;
+            let list = egui::Rect::from_min_max(full.min, egui::pos2(split, full.bottom()));
+            let side = egui::Rect::from_min_max(egui::pos2(split, full.top()), full.max);
+            theme::paint_inspector(ui.painter(), side);
+            let mut list_ui = ui.child_ui(list, egui::Layout::top_down(egui::Align::Min));
+            page_frame().show(&mut list_ui, |ui| {
+                self.list_header(ui, editable);
+                let height = ui.available_height().max(FILE_ROW_HEIGHT * 2.0);
+                self.file_table(ui, editable, height);
             });
+            let mut side_ui = ui.child_ui(side, egui::Layout::top_down(egui::Align::Min));
+            self.inspector_column(&mut side_ui, editable);
         } else {
-            self.workspace_ui(ui, editable);
-            ui.add_space(18.0);
-            self.queue_ui(ui);
+            egui::ScrollArea::vertical()
+                .id_source("conversion_narrow")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    page_frame().show(ui, |ui| {
+                        self.list_header(ui, editable);
+                        let rows = self.inputs.len().clamp(2, 5) as f32;
+                        self.file_table(ui, editable, rows * FILE_ROW_HEIGHT + 28.0);
+                        ui.add_space(16.0);
+                        theme::well().inner_margin(18.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            self.inspector_body(ui, editable);
+                            ui.add_space(12.0);
+                            self.inspector_footer(ui, editable);
+                        });
+                    });
+                });
         }
     }
 
-    fn workspace_ui(&mut self, ui: &mut Ui, editable: bool) {
-        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-        theme::page_header(
+    /// The empty page: a large drop stage, then recipes for common jobs.
+    fn start_page(&mut self, ui: &mut Ui, editable: bool, panel_height: f32) {
+        let mut open_link = false;
+        theme::page_header_with(
             ui,
             None,
             "Convert",
-            "Search for a tool, drop your files, or start from a link.",
-        );
-        ui.add_enabled_ui(editable, |ui| {
-            self.workflows_ui(ui);
-            ui.add_space(22.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Source")
-                        .font(theme::semibold(15.0))
-                        .color(theme::text()),
-                );
-                ui.add_space((ui.available_width() - 254.0).max(0.0));
-                if theme::segmented(ui, 0, &["From files", "From a link"]) == Some(1) {
-                    self.workflow_navigation = Some((WorkflowKind::Download, Vec::new()));
+            "Video, audio and images in the format you need. Nothing leaves this device.",
+            |ui| {
+                if ui
+                    .add_enabled(
+                        editable,
+                        theme::secondary_button("From a link").min_size(egui::vec2(0.0, 32.0)),
+                    )
+                    .on_hover_text("Download a file or video from a link you provide")
+                    .clicked()
+                {
+                    open_link = true;
                 }
-            });
-            ui.add_space(6.0);
-            if self.inputs.is_empty() {
-                self.drop_zone_ui(ui);
-            } else {
-                self.files_ui(ui);
-            }
-            if self.inputs.is_empty() {
-                return;
-            }
-            ui.add_space(14.0);
-            self.output_ui(ui);
-            ui.add_space(14.0);
-            let action = if self.is_running() {
-                "Converting files…".to_string()
-            } else {
-                self.start_label()
-            };
-            let start = theme::wide_primary(ui, !self.inputs.is_empty(), action);
-            // Shortcut hint inside the button, as in Linear and Raycast.
-            let keys = theme::shortcut_label("\u{21B5}");
-            let font = theme::semibold(12.0);
-            let width = theme::keys_width(ui.painter(), &keys, font.clone());
-            theme::paint_keys(
-                ui.painter(),
-                start.rect.right_center() - egui::vec2(16.0 + width, 0.0),
-                &keys,
-                font,
-                Color32::WHITE.gamma_multiply(0.7),
-            );
-            if start.on_hover_text("Start converting").clicked() {
-                self.start_queue(ui.ctx().clone());
-            }
-        });
-        if !editable && !self.is_running() {
+            },
+        );
+        if open_link {
+            self.workflow_navigation = Some((WorkflowKind::Download, Vec::new()));
+        }
+        self.notice_ui(ui);
+        let stage = (panel_height - 360.0).clamp(260.0, 380.0);
+        ui.add_enabled_ui(editable, |ui| self.drop_stage(ui, stage));
+        if !editable {
             ui.add_space(8.0);
             theme::hint(
                 ui,
-                "Another tool is working. Your files are ready when it finishes.",
+                "Another tool is working. You can add files when it finishes.",
             );
         }
-        if let Some(notice) = &self.notice {
-            ui.add_space(10.0);
-            theme::well().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                theme::hint(ui, notice);
-            });
-        }
-        ui.add_space(14.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 18.0;
-            for text in [
-                "Folders include subfolders",
-                "Originals stay unchanged",
-                "Every output is verified",
-            ] {
-                theme::icon_label(ui, Icon::Check, theme::success(), text);
-            }
-        });
-        ui.add_space(8.0);
-        ui.collapsing(
-            RichText::new("Advanced settings")
-                .font(theme::semibold(13.0))
-                .color(theme::text_2()),
-            |ui| {
-                ui.add_enabled_ui(editable, |ui| {
-                    theme::field(ui, "Output path", |ui| {
-                        theme::wide_input(ui, &mut self.output_directory, "Folder for new files");
-                    });
+        ui.add_space(28.0);
+        theme::overline(ui, "Start with a recipe");
+        ui.add_space(2.0);
+        let recipes = recipes();
+        let columns = if ui.available_width() > 760.0 { 3 } else { 2 };
+        let mut picked = None;
+        ui.add_enabled_ui(editable, |ui| {
+            for (row_index, row) in recipes.chunks(columns).enumerate() {
+                ui.columns(columns, |cols| {
+                    for (index, (col, recipe)) in cols.iter_mut().zip(row).enumerate() {
+                        if recipe_tile(col, recipe) {
+                            picked = Some(row_index * columns + index);
+                        }
+                    }
                 });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Local conversion tools")
-                        .font(theme::semibold(13.0))
-                        .color(theme::text()),
-                );
-                for dependency in &self.dependency_status {
-                    let location = dependency
-                        .path
-                        .as_ref()
-                        .map(|path| theme::display_path(path))
-                        .unwrap_or_else(|| "Not installed".to_string());
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{} · {}", dependency.name, location))
-                                .size(12.0)
-                                .color(theme::muted()),
-                        )
-                        .wrap(true),
-                    );
-                }
-                if ui.add(quiet_button("Check tools again")).clicked() {
-                    self.dependency_status = dependencies();
-                }
-                theme::hint(
-                    ui,
-                    "Images use the first frame. JPEG replaces transparency with white.",
-                );
-            },
-        );
-    }
-
-    fn workflows_ui(&mut self, ui: &mut Ui) {
-        let focused_id = egui::Id::new("conversion_search_focused");
-        let focused = ui
-            .ctx()
-            .data(|data| data.get_temp::<bool>(focused_id))
-            .unwrap_or(false);
-        let search = egui::Frame::none()
-            .fill(theme::surface())
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                if focused {
-                    theme::accent()
-                } else {
-                    theme::line_strong()
-                },
-            ))
-            .rounding(theme::RADIUS_LG)
-            .inner_margin(egui::Margin::symmetric(14.0, 11.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    theme::icon(ui, Icon::Search, 17.0, theme::muted());
-                    let width = (ui.available_width()
-                        - if self.workflow_search.is_empty() {
-                            60.0
-                        } else {
-                            64.0
-                        })
-                    .max(80.0);
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut self.workflow_search)
-                            .frame(false)
-                            .desired_width(width)
-                            .font(egui::FontId::proportional(15.0))
-                            .hint_text(
-                                RichText::new("Try “merge PDFs”, “subtitles”, “HEIC to JPG”…")
-                                    .color(theme::faint()),
-                            ),
-                    );
-                    if std::mem::take(&mut self.focus_search) {
-                        response.request_focus();
-                    }
-                    if !self.workflow_search.is_empty() {
-                        if ui.add(quiet_button("Clear")).clicked() {
-                            self.workflow_search.clear();
-                        }
-                    } else if !response.has_focus() {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            theme::kbd(ui, "/").on_hover_text("Press / to search tools");
-                        });
-                    }
-                    response.has_focus()
-                })
-                .inner
-            });
-        let has_focus = search.inner;
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(focused_id, has_focus));
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(5.0, 8.0);
-            for (label, filter) in [
-                ("All", MediaFilter::All),
-                ("Video", MediaFilter::Video),
-                ("Audio", MediaFilter::Audio),
-                ("Images", MediaFilter::Image),
-            ] {
-                if theme::chip(ui, label, self.media_filter == filter, None).clicked() {
-                    self.media_filter = filter;
-                }
-            }
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 30.0), egui::Sense::hover());
-            ui.painter().line_segment(
-                [
-                    egui::pos2(rect.center().x, rect.top() + 7.0),
-                    egui::pos2(rect.center().x, rect.bottom() - 7.0),
-                ],
-                egui::Stroke::new(1.0_f32, theme::line()),
-            );
-            for studio in [Studio::Pdf, Studio::Subtitles, Studio::Documents] {
-                if theme::chip(ui, studio.title(), false, Some(studio.color()))
-                    .on_hover_text(studio.blurb())
-                    .clicked()
-                {
-                    self.workflow_navigation = Some((studio.default_kind(), Vec::new()));
-                }
+                ui.add_space(2.0);
             }
         });
-        ui.add_space(16.0);
-        ui.label(
-            RichText::new("Quick start")
-                .font(theme::semibold(15.0))
-                .color(theme::text()),
-        );
-        ui.add_space(4.0);
-        let search = self.workflow_search.trim().to_lowercase();
-        let mut cards: Vec<QuickCard> = Vec::new();
-        for workflow in WORKFLOWS {
-            let matches_category =
-                self.media_filter == MediaFilter::All || self.media_filter == workflow.category;
-            let searchable = format!("{} {} {}", workflow.title, workflow.detail, workflow.format)
-                .to_lowercase();
-            if !matches_category || !searchable.contains(&search) {
-                continue;
+        match picked.map(|index| recipes[index].action) {
+            Some(RecipeAction::Format(format)) => {
+                self.format = format;
+                self.choose_files();
             }
-            let (icon, hue) = match workflow.category {
-                MediaFilter::Audio => (Icon::Audio, theme::hue_audio()),
-                MediaFilter::Image => (Icon::Image, theme::hue_image()),
-                _ => (Icon::Video, theme::hue_video()),
-            };
-            cards.push((
-                icon,
-                hue,
-                workflow.title,
-                workflow.detail,
-                Some(workflow.format),
-                None,
-            ));
-        }
-        let tools = file_workflows::tools();
-        if self.media_filter == MediaFilter::All {
-            for tool in &tools {
-                let haystack =
-                    format!("{} {} {}", tool.title, tool.category, tool.description).to_lowercase();
-                if (!search.is_empty() && haystack.contains(&search))
-                    || (search.is_empty() && tool.kind == WorkflowKind::PdfMerge)
-                {
-                    let studio = studio_for(tool.kind);
-                    cards.push((
-                        studio.icon(),
-                        studio.color(),
-                        tool.title.as_str(),
-                        tool.description.as_str(),
-                        None,
-                        Some(tool.kind),
-                    ));
-                }
+            Some(RecipeAction::Tool(kind)) => {
+                self.workflow_navigation = Some((kind, Vec::new()));
             }
-        }
-        if cards.is_empty() {
-            theme::hint(
-                ui,
-                "No matching workflows. Try another search or choose a format below.",
-            );
-            return;
-        }
-        // About 240 px per card keeps titles and details on one line each.
-        let columns = ((ui.available_width() + 8.0) / 240.0)
-            .floor()
-            .clamp(1.0, 4.0) as usize;
-        let mut navigate = None;
-        for row in cards.chunks(columns) {
-            ui.columns(columns, |cols| {
-                for (col, (icon, hue, title, detail, format, kind)) in cols.iter_mut().zip(row) {
-                    let selected = format.is_some_and(|format| format == self.format);
-                    if quick_card(col, *icon, *hue, title, detail, selected) {
-                        if let Some(format) = format {
-                            self.format = *format;
-                        }
-                        if let Some(kind) = kind {
-                            navigate = Some(*kind);
-                        }
-                    }
-                }
-            });
-        }
-        if let Some(kind) = navigate {
-            self.workflow_navigation = Some((kind, Vec::new()));
+            None => {}
         }
     }
 
-    fn drop_zone_ui(&mut self, ui: &mut Ui) {
+    fn drop_stage(&mut self, ui: &mut Ui, height: f32) {
         let hovered = ui.ctx().input(|input| !input.raw.hovered_files.is_empty());
         let (rect, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 248.0),
+            egui::vec2(ui.available_width(), height),
             egui::Sense::hover(),
         );
         let painter = ui.painter();
         painter.rect_filled(
             rect,
-            theme::RADIUS_LG,
+            theme::RADIUS_LG + 4.0,
             if hovered {
                 theme::accent_soft()
             } else {
@@ -710,7 +420,7 @@ impl ConvertTab {
         theme::dashed_rect(
             painter,
             rect.shrink(0.5),
-            theme::RADIUS_LG,
+            theme::RADIUS_LG + 4.0,
             egui::Stroke::new(
                 1.2_f32,
                 if hovered {
@@ -720,34 +430,36 @@ impl ConvertTab {
                 },
             ),
         );
-        draw_drop_art(painter, egui::pos2(rect.center().x, rect.top() + 54.0));
+        let center = rect.center() - egui::vec2(0.0, 18.0);
+        draw_drop_art(painter, center - egui::vec2(0.0, 62.0));
         painter.text(
-            egui::pos2(rect.center().x, rect.top() + 104.0),
+            center - egui::vec2(0.0, 6.0),
             egui::Align2::CENTER_CENTER,
             if hovered {
                 "Release to add your files"
             } else {
-                "Drop files or folders here"
+                "Drop files or folders to convert"
             },
-            theme::semibold(17.0),
+            theme::semibold(19.0),
             theme::text(),
         );
         painter.text(
-            egui::pos2(rect.center().x, rect.top() + 128.0),
+            center + egui::vec2(0.0, 20.0),
             egui::Align2::CENTER_CENTER,
-            "Video, audio and images — one file or a whole folder.",
+            "One file or a whole folder. Subfolders are included.",
             egui::FontId::proportional(13.0),
             theme::muted(),
         );
-        let button_y = rect.top() + 176.0;
+        let buttons_y = center.y + 64.0;
         if ui
             .put(
                 egui::Rect::from_center_size(
-                    egui::pos2(rect.center().x - 64.0, button_y),
+                    egui::pos2(center.x - 64.0, buttons_y),
                     egui::vec2(120.0, 36.0),
                 ),
-                theme::primary_button("Add files"),
+                theme::primary_button("Choose files"),
             )
+            .on_hover_text(format!("Choose files  {}", theme::shortcut_label("O")))
             .clicked()
         {
             self.choose_files();
@@ -755,74 +467,611 @@ impl ConvertTab {
         if ui
             .put(
                 egui::Rect::from_center_size(
-                    egui::pos2(rect.center().x + 64.0, button_y),
+                    egui::pos2(center.x + 64.0, buttons_y),
                     egui::vec2(120.0, 36.0),
                 ),
-                theme::secondary_button("Add folder"),
+                theme::secondary_button("Add a folder"),
             )
             .clicked()
         {
             self.choose_folder_inputs();
         }
         ui.painter().text(
-            egui::pos2(rect.center().x, rect.bottom() - 22.0),
+            egui::pos2(rect.center().x, rect.bottom() - 24.0),
             egui::Align2::CENTER_CENTER,
-            "MP4 · MOV · MKV · MP3 · WAV · JPG · PNG · HEIC · WEBP",
+            "MP4 · MOV · MKV · WEBM · MP3 · WAV · FLAC · JPG · PNG · HEIC · WEBP",
             theme::semibold(10.5),
             theme::faint(),
         );
         ui.advance_cursor_after_rect(rect);
     }
 
-    fn files_ui(&mut self, ui: &mut Ui) {
-        theme::card().inner_margin(16.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+    fn notice_ui(&self, ui: &mut Ui) {
+        if let Some(notice) = &self.notice {
+            egui::Frame::none()
+                .fill(theme::warning_soft())
+                .rounding(theme::RADIUS)
+                .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        theme::icon(ui, Icon::Info, 14.0, theme::warning());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(notice).size(12.5).color(theme::text_2()),
+                            )
+                            .wrap(true),
+                        );
+                    });
+                });
+            ui.add_space(12.0);
+        }
+    }
+
+    /// Title, file count and total size, and the list's own actions.
+    fn list_header(&mut self, ui: &mut Ui, editable: bool) {
+        let bytes = self.input_bytes();
+        let count = self.inputs.len();
+        let summary = if count == 0 {
+            "Your converted files stay listed here until you start over.".to_string()
+        } else {
+            format!(
+                "{} · {} · Drop more anywhere in this window.",
+                files_label(count),
+                size_label(bytes)
+            )
+        };
+        let (mut add, mut folder, mut clear) = (false, false, false);
+        theme::page_header_with(ui, None, "Convert", &summary, |ui| {
+            add = ui
+                .add_enabled(
+                    editable,
+                    theme::secondary_button("Add files").min_size(egui::vec2(0.0, 32.0)),
+                )
+                .on_hover_text(format!("Add files  {}", theme::shortcut_label("O")))
+                .clicked();
+            folder = ui
+                .add_enabled(
+                    editable,
+                    theme::secondary_button("Add folder").min_size(egui::vec2(0.0, 32.0)),
+                )
+                .clicked();
+            clear = ui
+                .add_enabled(
+                    editable && count > 0,
+                    theme::ghost_button("Clear").min_size(egui::vec2(0.0, 32.0)),
+                )
+                .on_hover_text("Remove every file from the list")
+                .clicked();
+        });
+        if add {
+            self.choose_files();
+        }
+        if folder {
+            self.choose_folder_inputs();
+        }
+        if clear {
+            self.inputs.clear();
+            self.inputs_changed();
+        }
+        self.notice_ui(ui);
+    }
+
+    /// Every selected file, one row each. A row is also the file's place in
+    /// the queue: its progress, verified result or error replace the
+    /// separate queue column earlier versions had.
+    fn file_table(&mut self, ui: &mut Ui, editable: bool, height: f32) {
+        let width = ui.available_width();
+        let (header, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
+        let painter = ui.painter();
+        for (x, align, text) in [
+            (header.left() + 8.0, egui::Align2::LEFT_CENTER, "File"),
+            (header.right() - 8.0, egui::Align2::RIGHT_CENTER, "Result"),
+        ] {
+            painter.text(
+                egui::pos2(x, header.center().y),
+                align,
+                text,
+                theme::semibold(11.5),
+                theme::faint(),
+            );
+        }
+        painter.line_segment(
+            [header.left_bottom(), header.right_bottom()],
+            egui::Stroke::new(1.0_f32, theme::line()),
+        );
+        let by_source: std::collections::HashMap<&Path, &QueueEntry> = self
+            .queue
+            .iter()
+            .map(|entry| (entry.source.as_path(), entry))
+            .collect();
+        let mut remove = None;
+        let ctx = ui.ctx().clone();
+        let format = self.format;
+        let (inputs, previews) = (&self.inputs, &mut self.previews);
+        let list_height = (inputs.len() as f32 * FILE_ROW_HEIGHT + 2.0).min(height - 24.0 - 64.0);
+        egui::ScrollArea::vertical()
+            .id_source("conversion_inputs")
+            .auto_shrink([false, true])
+            .max_height(list_height.max(FILE_ROW_HEIGHT))
+            .show_rows(ui, FILE_ROW_HEIGHT, inputs.len(), |ui, rows| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for index in rows {
+                    let path = &inputs[index];
+                    let preview = previews.get(&ctx, path);
+                    let entry = by_source.get(path.as_path()).copied();
+                    if file_row(ui, path, preview, entry, format, editable) {
+                        remove = Some(index);
+                    }
+                }
+            });
+        if let Some(index) = remove {
+            self.inputs.remove(index);
+            self.inputs_changed();
+        }
+        ui.add_space(10.0);
+        if add_more_row(ui, editable) {
+            self.choose_files();
+        }
+    }
+
+    /// The inspector: settings scroll, the action footer stays put.
+    fn inspector_column(&mut self, ui: &mut Ui, editable: bool) {
+        let id = egui::Id::new("conversion_inspector_footer");
+        let (body, footer) = theme::inspector_split(ui, id);
+        let mut body_ui = ui.child_ui(body, egui::Layout::top_down(egui::Align::Min));
+        egui::ScrollArea::vertical()
+            .id_source("conversion_inspector")
+            .auto_shrink([false, false])
+            .show(&mut body_ui, |ui| {
+                egui::Frame::none()
+                    .inner_margin(egui::Margin::symmetric(20.0, 24.0))
+                    .show(ui, |ui| self.inspector_body(ui, editable));
+            });
+        let mut footer_ui = ui.child_ui(footer, egui::Layout::top_down(egui::Align::Min));
+        let used = egui::Frame::none()
+            .inner_margin(20.0)
+            .show(&mut footer_ui, |ui| self.inspector_footer(ui, editable))
+            .response
+            .rect
+            .height();
+        theme::record_footer(ui, id, used);
+    }
+
+    /// Output format, destination and the verification promise.
+    fn inspector_body(&mut self, ui: &mut Ui, editable: bool) {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        theme::inspector_heading(ui, "Convert to");
+        let kinds: Vec<MediaKind> = self.inputs.iter().map(|path| MediaKind::of(path)).collect();
+        let gap = 6.0;
+        let tile = egui::vec2(((ui.available_width() - gap * 4.0) / 5.0).floor(), 32.0);
+        for (group, formats) in FORMAT_GROUPS {
+            let fits = kinds.is_empty() || kinds.iter().any(|kind| kind.accepts(formats[0]));
+            ui.label(RichText::new(*group).size(11.5).color(if fits {
+                theme::muted()
+            } else {
+                theme::faint()
+            }))
+            .on_hover_text(if fits {
+                ""
+            } else {
+                "None of these files can become this kind of file"
+            });
+            ui.add_space(-4.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for format in *formats {
+                    let label = format.to_string().to_uppercase();
+                    if theme::option_tile(
+                        ui,
+                        tile,
+                        &label,
+                        self.format == *format,
+                        editable && fits,
+                    )
+                    .on_hover_text(format_note(*format))
+                    .clicked()
+                    {
+                        self.format = *format;
+                    }
+                }
+            });
+        }
+        ui.add_space(2.0);
+        egui::Frame::none()
+            .fill(theme::surface())
+            .stroke(egui::Stroke::new(1.0_f32, theme::line()))
+            .rounding(theme::RADIUS)
+            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(
-                    RichText::new("Your files")
-                        .font(theme::semibold(14.0))
+                    RichText::new(self.format.to_string().to_uppercase())
+                        .font(theme::semibold(12.5))
                         .color(theme::text()),
                 );
-                theme::badge(ui, &self.inputs.len().to_string(), Tone::Accent);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format_note(self.format))
+                            .size(12.0)
+                            .color(theme::muted()),
+                    )
+                    .wrap(true),
+                );
+            });
+        let misfits: Vec<MediaKind> = kinds
+            .iter()
+            .copied()
+            .filter(|kind| !kind.accepts(self.format))
+            .collect();
+        if let Some(first) = misfits.first() {
+            let noun = if misfits.iter().all(|kind| kind == first) {
+                first.noun(misfits.len())
+            } else if misfits.len() == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                theme::icon(ui, Icon::Warning, 13.0, theme::warning());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} {noun} can’t become {}. Pick another format or remove {}.",
+                            misfits.len(),
+                            self.format.to_string().to_uppercase(),
+                            if misfits.len() == 1 { "it" } else { "them" }
+                        ))
+                        .size(12.0)
+                        .color(theme::warning()),
+                    )
+                    .wrap(true),
+                );
+            });
+        }
+        ui.add_space(8.0);
+        theme::divider(ui);
+        ui.add_space(8.0);
+        theme::inspector_heading(ui, "Save to");
+        let directory = PathBuf::from(&self.output_directory);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            theme::icon_tile(ui, Icon::Folder, theme::accent(), 30.0);
+            // The Change button is 72 points wide and sits flush right.
+            let width = (ui.available_width() - 82.0).max(60.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 30.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(file_name(&directory))
+                                .font(theme::semibold(13.0))
+                                .color(theme::text()),
+                        )
+                        .truncate(true),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                directory
+                                    .parent()
+                                    .map(theme::display_path)
+                                    .unwrap_or_default(),
+                            )
+                            .size(11.5)
+                            .color(theme::muted()),
+                        )
+                        .truncate(true),
+                    )
+                    .on_hover_text(&self.output_directory);
+                },
+            );
+            if ui
+                .add_enabled_ui(editable, |ui| {
+                    ui.add_sized(
+                        egui::vec2(ui.available_width().max(72.0), 30.0),
+                        theme::small_button("Change"),
+                    )
+                })
+                .inner
+                .clicked()
+            {
+                if let Some(directory) = rfd::FileDialog::new().pick_folder() {
+                    self.output_directory = directory.to_string_lossy().into_owned();
+                }
+            }
+        });
+        ui.collapsing(
+            RichText::new("Edit path").size(12.0).color(theme::muted()),
+            |ui| {
+                ui.add_enabled_ui(editable, |ui| {
+                    theme::wide_input(ui, &mut self.output_directory, "Folder for new files");
+                });
+            },
+        );
+        theme::hint(
+            ui,
+            &format!(
+                "Originals stay untouched. New files end in .converted.{} and never replace an existing file.",
+                self.format.extension()
+            ),
+        );
+        ui.add_space(8.0);
+        theme::divider(ui);
+        ui.add_space(8.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            theme::icon(ui, Icon::Shield, 15.0, theme::success());
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Every output is verified before it is marked ready.")
+                        .size(12.0)
+                        .color(theme::text_2()),
+                )
+                .wrap(true),
+            );
+        });
+    }
+
+    /// The inspector's pinned footer: the Convert button, live progress
+    /// while converting, and the result once the queue finishes.
+    fn inspector_footer(&mut self, ui: &mut Ui, editable: bool) {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let running = self.is_running();
+        if running {
+            let finished = self
+                .queue
+                .iter()
+                .filter(|entry| is_finished(entry.state))
+                .count();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Converting {} of {}",
+                        (finished + 1).min(self.queue.len()),
+                        self.queue.len()
+                    ))
+                    .font(theme::semibold(13.0))
+                    .color(theme::text()),
+                );
+                if let Some(left) = self.time_left() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(time_left_label(left))
+                                .size(12.0)
+                                .color(theme::muted()),
+                        );
+                    });
+                }
+            });
+            progress_bar(ui, self.done_fraction(), theme::accent());
+            let cancelling = self
+                .cancel
+                .as_ref()
+                .map(CancelToken::is_cancelled)
+                .unwrap_or(false);
+            if ui
+                .add_enabled(
+                    !cancelling,
+                    theme::secondary_button(if cancelling {
+                        "Cancelling…"
+                    } else {
+                        "Cancel"
+                    })
+                    .min_size(egui::vec2(ui.available_width(), 36.0)),
+                )
+                .on_hover_text("Stop after the current step. Finished files are kept.")
+                .clicked()
+            {
+                if let Some(cancel) = &self.cancel {
+                    cancel.cancel();
+                }
+                *self.status.lock().unwrap() = "Cancelling conversion queue…".to_string();
+            }
+            return;
+        }
+        if !self.queue.is_empty() {
+            self.result_card(ui);
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(files_label(self.inputs.len()))
+                        .size(12.5)
+                        .color(theme::text_2()),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(quiet_button("Clear")).clicked() {
-                        self.inputs.clear();
-                        self.forget_unused_previews();
+                    ui.label(
+                        RichText::new(size_label(self.input_bytes()))
+                            .size(12.5)
+                            .color(theme::muted()),
+                    );
+                });
+            });
+        }
+        let can_start = editable && !self.inputs.is_empty();
+        let start = ui.add_enabled(
+            can_start,
+            theme::primary_button(self.start_label())
+                .min_size(egui::vec2(ui.available_width(), 40.0)),
+        );
+        if can_start {
+            // Shortcut hint inside the button, as in Linear and Raycast.
+            let keys = theme::shortcut_label("\u{21B5}");
+            let font = theme::semibold(12.0);
+            let width = theme::keys_width(ui.painter(), &keys, font.clone());
+            theme::paint_keys(
+                ui.painter(),
+                start.rect.right_center() - egui::vec2(14.0 + width, 0.0),
+                &keys,
+                font,
+                Color32::WHITE.gamma_multiply(0.7),
+            );
+        }
+        if start.on_hover_text("Start converting").clicked() {
+            self.start_queue(ui.ctx().clone());
+        }
+        if !editable {
+            theme::hint(ui, "Another tool is working. Convert when it finishes.");
+        }
+    }
+
+    /// What the last queue did: outcome, time, size change, and shortcuts.
+    fn result_card(&mut self, ui: &mut Ui) {
+        let completed: Vec<&QueueEntry> = self
+            .queue
+            .iter()
+            .filter(|entry| matches!(entry.state, JobState::Completed))
+            .collect();
+        let failed = self
+            .queue
+            .iter()
+            .filter(|entry| matches!(entry.state, JobState::Failed))
+            .count();
+        let cancelled = self.queue.len() - completed.len() - failed;
+        let (before, after) = completed
+            .iter()
+            .filter_map(|entry| entry.sizes)
+            .fold((0, 0), |(a, b), (before, after)| (a + before, b + after));
+        let first_output = completed.first().map(|entry| entry.output.clone());
+        let mut start_over = false;
+        egui::Frame::none()
+            .fill(theme::surface())
+            .stroke(egui::Stroke::new(1.0_f32, theme::line()))
+            .rounding(theme::RADIUS + 2.0)
+            .inner_margin(12.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.spacing_mut().interact_size.y = 18.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (icon, color, text) = if failed > 0 {
+                        (
+                            Icon::Alert,
+                            theme::danger(),
+                            format!("{} verified · {failed} failed", completed.len()),
+                        )
+                    } else if cancelled > 0 {
+                        (
+                            Icon::Info,
+                            theme::muted(),
+                            format!("{} verified · {cancelled} cancelled", completed.len()),
+                        )
+                    } else {
+                        (
+                            Icon::CheckCircle,
+                            theme::success(),
+                            format!("{} converted and verified", files_label(completed.len())),
+                        )
+                    };
+                    theme::icon(ui, icon, 15.0, color);
+                    ui.label(
+                        RichText::new(text)
+                            .font(theme::semibold(13.0))
+                            .color(theme::text()),
+                    );
+                    if let Some(took) = self.queue_time {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(elapsed_label(took))
+                                    .size(12.0)
+                                    .color(theme::muted()),
+                            )
+                            .on_hover_text("How long the queue took");
+                        });
                     }
-                    if ui.add(quiet_button("Add folder")).clicked() {
-                        self.choose_folder_inputs();
+                });
+                if before > 0 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add_space(21.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} → {}",
+                                size_label(before),
+                                size_label(after)
+                            ))
+                            .size(12.0)
+                            .color(theme::text_2()),
+                        );
+                        if let Some(change) = size_change(before, after) {
+                            ui.label(
+                                RichText::new(change)
+                                    .font(theme::semibold(12.0))
+                                    .color(size_change_color(before, after)),
+                            );
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_space(15.0);
+                    if let Some(output) = &first_output {
+                        if ui
+                            .add(theme::small_button(os::reveal_label()))
+                            .on_hover_text(output.display().to_string())
+                            .clicked()
+                        {
+                            if let Err(error) = os::reveal(output) {
+                                toast::error(
+                                    ui.ctx(),
+                                    format!("Could not open the folder: {error}"),
+                                );
+                            }
+                        }
                     }
-                    if ui.add(quiet_button("Add files")).clicked() {
-                        self.choose_files();
+                    if ui
+                        .add(theme::small_button("Start over"))
+                        .on_hover_text("Clear the list and the results")
+                        .clicked()
+                    {
+                        start_over = true;
                     }
                 });
             });
-            ui.add_space(6.0);
-            let mut remove = None;
-            let rows = self.inputs.len().min(4) as f32;
-            let ctx = ui.ctx().clone();
-            let (inputs, previews) = (&self.inputs, &mut self.previews);
-            egui::ScrollArea::vertical()
-                .id_source("conversion_inputs")
-                // Explicit: the page column is laid out with no fixed height,
-                // so the list must not size itself from the space left over.
-                .max_height(rows * (FILE_ROW_HEIGHT + 6.0))
-                .min_scrolled_height(rows * (FILE_ROW_HEIGHT + 6.0))
-                .show_rows(ui, FILE_ROW_HEIGHT, inputs.len(), |ui, rows| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    for index in rows {
-                        let preview = previews.get(&ctx, &inputs[index]);
-                        if file_row(ui, &inputs[index], preview) {
-                            remove = Some(index);
-                        }
-                    }
-                });
-            if let Some(index) = remove {
-                self.inputs.remove(index);
-                self.forget_unused_previews();
-            }
-            theme::hint(ui, "Drop more files or folders anywhere in this window.");
-        });
+        if start_over {
+            self.inputs.clear();
+            self.queue.clear();
+            self.queue_time = None;
+            self.inputs_changed();
+        }
+    }
+
+    /// Total size of the selected files, cached until the list changes.
+    fn input_bytes(&mut self) -> u64 {
+        if let Some(bytes) = self.input_bytes {
+            return bytes;
+        }
+        let bytes = self.inputs.iter().filter_map(|path| file_size(path)).sum();
+        self.input_bytes = Some(bytes);
+        bytes
+    }
+
+    /// Call after changing `inputs`: refresh cached facts and thumbnails.
+    fn inputs_changed(&mut self) {
+        self.input_bytes = None;
+        self.forget_unused_previews();
+    }
+
+    /// Pick a format that suits the files when the current one suits none
+    /// of them, e.g. JPG after dropping iPhone photos.
+    fn fit_format(&mut self) {
+        let kinds: Vec<MediaKind> = self.inputs.iter().map(|path| MediaKind::of(path)).collect();
+        if kinds.is_empty() || kinds.iter().any(|kind| kind.accepts(self.format)) {
+            return;
+        }
+        let count = |wanted: MediaKind| kinds.iter().filter(|kind| **kind == wanted).count();
+        // `max_by_key` keeps the last of equals, so ties favour video.
+        let most = [MediaKind::Audio, MediaKind::Image, MediaKind::Video]
+            .into_iter()
+            .max_by_key(|kind| count(*kind))
+            .unwrap_or(MediaKind::Video);
+        self.format = most.default_format();
     }
 
     /// Free thumbnails no longer shown in the file list or the queue.
@@ -834,72 +1083,6 @@ impl ConvertTab {
             .chain(self.queue.iter().map(|entry| entry.source.as_path()))
             .collect();
         self.previews.retain(|path| shown.contains(path));
-    }
-
-    fn output_ui(&mut self, ui: &mut Ui) {
-        theme::card().inner_margin(16.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Convert to")
-                        .font(theme::semibold(14.0))
-                        .color(theme::text()),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::ComboBox::from_id_source("conversion_target_format")
-                        .width(120.0)
-                        .selected_text(
-                            RichText::new(self.format.to_string().to_uppercase())
-                                .font(theme::semibold(13.5))
-                                .color(theme::accent()),
-                        )
-                        .show_ui(ui, |ui| {
-                            for format in TargetFormat::all() {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.format,
-                                        *format,
-                                        format.to_string().to_uppercase(),
-                                    )
-                                    .clicked()
-                                {
-                                    ui.memory_mut(|memory| memory.close_popup());
-                                }
-                            }
-                        });
-                });
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                theme::icon(ui, Icon::Folder, 17.0, theme::muted());
-                let directory = PathBuf::from(&self.output_directory);
-                let short_name = file_name(&directory);
-                let label_width = (ui.available_width() - 84.0).max(60.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(label_width, 26.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_width(label_width);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(short_name).size(13.5).color(theme::text()),
-                            )
-                            .truncate(true),
-                        )
-                        .on_hover_text(&self.output_directory);
-                    },
-                );
-                if ui.add(quiet_button("Choose…")).clicked() {
-                    if let Some(directory) = rfd::FileDialog::new().pick_folder() {
-                        self.output_directory = directory.to_string_lossy().into_owned();
-                    }
-                }
-            });
-            theme::hint(
-                ui,
-                "New files get a .converted suffix. Existing files are never overwritten.",
-            );
-        });
     }
 
     fn choose_files(&mut self) {
@@ -1008,6 +1191,8 @@ impl ConvertTab {
                 return;
             }
         }
+        self.inputs_changed();
+        self.fit_format();
         if capped {
             self.notice = Some("Folder import reached its limit. A queue can contain up to 1,000 files; choose smaller folders to add the rest.".to_string());
         } else if rejected > 0 {
@@ -1079,315 +1264,276 @@ impl ConvertTab {
             ctx.request_repaint();
         }));
     }
+}
 
-    fn queue_ui(&mut self, ui: &mut Ui) {
-        let running = self.is_running();
-        let ctx = ui.ctx().clone();
-        let mut cleared = false;
-        egui::Frame::none()
-            .fill(theme::sunken())
-            .stroke(egui::Stroke::new(1.0_f32, theme::line()))
-            .rounding(theme::RADIUS_LG)
-            .inner_margin(18.0)
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                ui.set_min_height(560.0);
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Queue")
-                            .font(theme::semibold(15.0))
-                            .color(theme::text()),
-                    );
-                    if !self.queue.is_empty() {
-                        theme::badge(ui, &self.queue.len().to_string(), Tone::Neutral);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !running
-                            && !self.queue.is_empty()
-                            && ui.add(quiet_button("Clear")).clicked()
-                        {
-                            self.queue.clear();
-                            self.queue_time = None;
-                            cleared = true;
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                if self.queue.is_empty() {
-                    ui.add_space(140.0);
-                    theme::empty_state(
-                        ui,
-                        Icon::Queue,
-                        "Nothing converting yet",
-                        "Files you convert appear here.",
-                    );
-                    ui.add_space(140.0);
-                } else {
-                    self.queue_summary_ui(ui, running);
-                    if running {
-                        let cancelling = self
-                            .cancel
-                            .as_ref()
-                            .map(CancelToken::is_cancelled)
-                            .unwrap_or(false);
-                        let label = if cancelling {
-                            "Cancelling…"
-                        } else {
-                            "Cancel queue"
-                        };
-                        if ui
-                            .add_enabled(
-                                !cancelling,
-                                theme::danger_button(label)
-                                    .min_size(egui::vec2(ui.available_width(), 32.0)),
-                            )
-                            .clicked()
-                        {
-                            if let Some(cancel) = &self.cancel {
-                                cancel.cancel();
-                            }
-                            *self.status.lock().unwrap() =
-                                "Cancelling conversion queue…".to_string();
-                        }
-                        ui.add_space(6.0);
-                    }
-                    let (queue, previews) = (&self.queue, &mut self.previews);
-                    egui::ScrollArea::vertical()
-                        .id_source("conversion_queue_cards")
-                        .max_height(480.0)
-                        .min_scrolled_height(480.0)
-                        .show(ui, |ui| {
-                            for (index, entry) in queue.iter().enumerate() {
-                                // Only cards on screen ask for a thumbnail, so
-                                // a long queue does not compete with its own
-                                // conversions.
-                                let on_screen = ui.is_rect_visible(egui::Rect::from_min_size(
-                                    ui.cursor().min,
-                                    egui::vec2(ui.available_width(), 160.0),
-                                ));
-                                ui.push_id(index, |ui| {
-                                    let preview = if on_screen {
-                                        previews.get(&ctx, &entry.source)
-                                    } else {
-                                        previews.peek(&entry.source)
-                                    };
-                                    queue_card(ui, entry, preview);
-                                });
-                                ui.add_space(6.0);
-                            }
-                        });
-                }
-                ui.add_space(8.0);
-                theme::icon_label(
-                    ui,
-                    Icon::Shield,
-                    theme::success(),
-                    "Verified before marked ready",
-                );
-            });
-        if cleared {
-            self.forget_unused_previews();
-        }
-    }
+/// Margins of the Convert page inside the content panel.
+fn page_frame() -> egui::Frame {
+    egui::Frame::none().inner_margin(egui::Margin {
+        left: 32.0,
+        right: 28.0,
+        top: 28.0,
+        bottom: 20.0,
+    })
+}
 
-    /// Progress, time left (or time taken) and the overall size change.
-    fn queue_summary_ui(&self, ui: &mut Ui, running: bool) {
-        let finished = self
-            .queue
-            .iter()
-            .filter(|entry| is_finished(entry.state))
-            .count();
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("{finished} of {} done", self.queue.len()))
-                    .size(12.0)
-                    .color(theme::muted()),
-            );
-            let timing = if running {
-                self.time_left().map(time_left_label)
-            } else {
-                self.queue_time
-                    .map(|took| format!("Took {}", elapsed_label(took)))
-            };
-            if let Some(timing) = timing {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(RichText::new(timing).size(12.0).color(theme::muted()));
-                    theme::icon(ui, Icon::Clock, 12.0, theme::faint());
-                });
-            }
-        });
-        ui.add(
-            egui::ProgressBar::new(self.done_fraction())
-                .desired_height(4.0)
-                .fill(if running {
-                    theme::accent()
-                } else {
-                    theme::success()
-                }),
-        );
-        let (before, after) = self
-            .queue
-            .iter()
-            .filter_map(|entry| entry.sizes)
-            .fold((0, 0), |(a, b), (before, after)| (a + before, b + after));
-        if !running && before > 0 {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    RichText::new(format!("{} → {}", size_label(before), size_label(after)))
-                        .size(12.0)
-                        .color(theme::text_2()),
-                );
-                if let Some(change) = size_change(before, after) {
-                    ui.label(
-                        RichText::new(change)
-                            .font(theme::semibold(12.0))
-                            .color(size_change_color(before, after)),
-                    );
-                }
-            });
-        }
-        ui.add_space(6.0);
+/// `1 file`, `3 files`.
+fn files_label(count: usize) -> String {
+    if count == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{count} files")
     }
 }
 
-/// One job: preview, formats, state and, once verified, its outputs.
-fn queue_card(ui: &mut Ui, entry: &QueueEntry, preview: &Preview) {
-    theme::card()
-        .inner_margin(12.0)
-        .rounding(theme::RADIUS + 2.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (thumb, _) =
-                    ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
-                paint_thumbnail(ui, thumb, &entry.source, preview, 8.0);
-                let width = ui.available_width().max(40.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, 34.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.set_width(width);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(file_name(&entry.input))
-                                    .font(theme::semibold(12.5))
-                                    .color(theme::text()),
-                            )
-                            .truncate(true),
-                        )
-                        .on_hover_text(entry.input.display().to_string());
-                        ui.label(
-                            RichText::new(format!(
-                                "{} → {}",
-                                extension_label(&entry.input),
-                                extension_label(&entry.output)
-                            ))
-                            .size(11.0)
-                            .color(theme::muted()),
-                        );
-                    },
-                );
-            });
-            ui.add_space(2.0);
-            let active = matches!(entry.state, JobState::Running | JobState::Validating);
-            let tone = match entry.state {
-                JobState::Completed => Tone::Success,
-                JobState::Failed => Tone::Danger,
-                JobState::Running | JobState::Validating => Tone::Accent,
-                _ => Tone::Neutral,
-            };
-            let state = if active {
-                format!(
-                    "{} · {:.0}%",
-                    state_label(&entry.state),
-                    entry.progress * 100.0
-                )
-            } else {
-                state_label(&entry.state).to_string()
-            };
-            ui.horizontal(|ui| {
-                theme::badge(ui, &state, tone);
-                if let Some((before, after)) = entry.sizes {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.label(
-                        RichText::new(format!("{} → {}", size_label(before), size_label(after)))
-                            .size(11.0)
-                            .color(theme::muted()),
-                    )
-                    .on_hover_text("Size before and after");
-                    if let Some(change) = size_change(before, after) {
-                        ui.label(
-                            RichText::new(change)
-                                .font(theme::semibold(11.0))
-                                .color(size_change_color(before, after)),
-                        );
-                    }
-                }
-            });
-            if active {
-                ui.add(
-                    egui::ProgressBar::new(entry.progress)
-                        .desired_height(4.0)
-                        .fill(theme::accent())
-                        .animate(true),
-                );
-            }
-            if matches!(entry.state, JobState::Failed) && !entry.message.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(shorten(&entry.message, 120))
-                            .size(11.5)
-                            .color(theme::danger()),
-                    )
-                    .wrap(true),
-                )
-                .on_hover_text(&entry.message);
-            }
-            if matches!(entry.state, JobState::Completed) {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(file_name(&entry.output))
-                            .size(11.5)
-                            .color(theme::muted()),
-                    )
-                    .truncate(true),
-                )
-                .on_hover_text(format!("Verified output: {}", entry.output.display()));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if ui.add(quiet_button(os::reveal_label())).clicked() {
-                        if let Err(error) = os::reveal(&entry.output) {
-                            toast::error(ui.ctx(), format!("Could not open the folder: {error}"));
-                        }
-                    }
-                    if ui
-                        .add(theme::IconButton::new(Icon::External))
-                        .on_hover_text("Open with the default app")
-                        .clicked()
-                    {
-                        if let Err(error) = os::open(&entry.output) {
-                            toast::error(ui.ctx(), format!("Could not open the file: {error}"));
-                        }
-                    }
-                    if ui
-                        .add(theme::IconButton::new(Icon::Copy))
-                        .on_hover_text("Copy the file path")
-                        .clicked()
-                    {
-                        ui.output_mut(|output| {
-                            output.copied_text = entry.output.display().to_string()
-                        });
-                        toast::success(ui.ctx(), "Path copied");
-                    }
-                });
-            }
-        });
+/// A thin rounded progress bar across the available width.
+fn progress_bar(ui: &mut Ui, fraction: f32, color: Color32) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+    paint_progress(ui.painter(), rect, fraction, color);
 }
 
+fn paint_progress(painter: &egui::Painter, rect: egui::Rect, fraction: f32, color: Color32) {
+    let rounding = rect.height() / 2.0;
+    painter.rect_filled(rect, rounding, theme::hover());
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction > 0.0 {
+        let mut filled = rect;
+        filled.set_width((rect.width() * fraction).max(rect.height()));
+        painter.rect_filled(filled, rounding, color);
+    }
+}
+
+/// What kind of media a file is, judged from its extension.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MediaKind {
+    Video,
+    Audio,
+    Image,
+}
+
+impl MediaKind {
+    fn of(path: &Path) -> Self {
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if [
+            "png", "jpg", "jpeg", "webp", "tif", "tiff", "gif", "bmp", "heic", "heif",
+        ]
+        .contains(&extension.as_str())
+        {
+            MediaKind::Image
+        } else if ["mp3", "m4a", "aac", "wav", "flac", "ogg", "aif", "aiff"]
+            .contains(&extension.as_str())
+        {
+            MediaKind::Audio
+        } else {
+            MediaKind::Video
+        }
+    }
+
+    /// Whether the engine can turn this kind of file into `format`: images
+    /// only become images, audio only audio, and video anything but an image.
+    fn accepts(self, format: TargetFormat) -> bool {
+        match self {
+            MediaKind::Image => format.is_image(),
+            MediaKind::Audio => format.is_audio(),
+            MediaKind::Video => !format.is_image(),
+        }
+    }
+
+    fn default_format(self) -> TargetFormat {
+        match self {
+            MediaKind::Video => TargetFormat::Mp4,
+            MediaKind::Audio => TargetFormat::Mp3,
+            MediaKind::Image => TargetFormat::Jpg,
+        }
+    }
+
+    fn noun(self, count: usize) -> &'static str {
+        match (self, count == 1) {
+            (MediaKind::Video, true) => "video",
+            (MediaKind::Video, false) => "videos",
+            (MediaKind::Audio, true) => "audio file",
+            (MediaKind::Audio, false) => "audio files",
+            (MediaKind::Image, true) => "image",
+            (MediaKind::Image, false) => "images",
+        }
+    }
+}
+
+/// Output formats as the inspector groups them.
+const FORMAT_GROUPS: &[(&str, &[TargetFormat])] = &[
+    (
+        "Video",
+        &[
+            TargetFormat::Mp4,
+            TargetFormat::Mkv,
+            TargetFormat::Mov,
+            TargetFormat::Webm,
+        ],
+    ),
+    (
+        "Audio",
+        &[
+            TargetFormat::Mp3,
+            TargetFormat::M4a,
+            TargetFormat::Wav,
+            TargetFormat::Flac,
+            TargetFormat::Ogg,
+        ],
+    ),
+    (
+        "Image",
+        &[
+            TargetFormat::Png,
+            TargetFormat::Jpg,
+            TargetFormat::Webp,
+            TargetFormat::Tiff,
+        ],
+    ),
+];
+
+/// One line on what each format produces, matching the engine's settings.
+fn format_note(format: TargetFormat) -> &'static str {
+    match format {
+        TargetFormat::Mp4 => "H.264 video with AAC audio. Plays almost everywhere.",
+        TargetFormat::Mkv => "H.264 and AAC in a Matroska file, popular with media players.",
+        TargetFormat::Mov => "H.264 and AAC in a QuickTime file for Apple apps.",
+        TargetFormat::Webm => "VP9 video with Opus audio, made for the web.",
+        TargetFormat::Mp3 => "High-quality variable bitrate MP3 that plays anywhere.",
+        TargetFormat::M4a => "AAC audio at 192 kbps, as used by Apple Music.",
+        TargetFormat::Wav => "Uncompressed 16-bit audio for editing.",
+        TargetFormat::Flac => "Lossless audio at about half the size of WAV.",
+        TargetFormat::Ogg => "Vorbis audio, an open format for games and the web.",
+        TargetFormat::Png => "Lossless image that keeps transparency.",
+        TargetFormat::Jpg => "Small photo files. Transparency becomes white.",
+        TargetFormat::Webp => "Modern web image, usually smaller than JPG.",
+        TargetFormat::Tiff => "Lossless image for print and editing.",
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecipeAction {
+    Format(TargetFormat),
+    Tool(WorkflowKind),
+}
+
+struct Recipe {
+    icon: Icon,
+    hue: Color32,
+    title: &'static str,
+    detail: &'static str,
+    action: RecipeAction,
+}
+
+/// Common jobs on the empty Convert page. Hues are read when drawn so they
+/// follow the light or dark palette.
+fn recipes() -> [Recipe; 6] {
+    [
+        Recipe {
+            icon: Icon::Video,
+            hue: theme::hue_video(),
+            title: "Video to MP4",
+            detail: "Plays on every phone, TV and browser",
+            action: RecipeAction::Format(TargetFormat::Mp4),
+        },
+        Recipe {
+            icon: Icon::Audio,
+            hue: theme::hue_audio(),
+            title: "Extract audio as MP3",
+            detail: "Keep just the soundtrack of a video",
+            action: RecipeAction::Format(TargetFormat::Mp3),
+        },
+        Recipe {
+            icon: Icon::Image,
+            hue: theme::hue_image(),
+            title: "iPhone photos to JPG",
+            detail: "Turn HEIC pictures into JPG",
+            action: RecipeAction::Format(TargetFormat::Jpg),
+        },
+        Recipe {
+            icon: Icon::Video,
+            hue: theme::hue_download(),
+            title: "Video for the web",
+            detail: "Small VP9 WebM files for sites",
+            action: RecipeAction::Format(TargetFormat::Webm),
+        },
+        Recipe {
+            icon: Icon::Pdf,
+            hue: theme::hue_pdf(),
+            title: "Merge PDFs",
+            detail: "Combine files in the order you choose",
+            action: RecipeAction::Tool(WorkflowKind::PdfMerge),
+        },
+        Recipe {
+            icon: Icon::Subtitles,
+            hue: theme::hue_subtitle(),
+            title: "Convert subtitles",
+            detail: "SRT, VTT, ASS and more",
+            action: RecipeAction::Tool(WorkflowKind::SubtitleConvert),
+        },
+    ]
+}
+
+/// A recipe on the empty page. Returns true when clicked.
+fn recipe_tile(ui: &mut Ui, recipe: &Recipe) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 62.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, recipe.title));
+    let hovered = ui
+        .ctx()
+        .animate_bool(response.id, response.hovered() && ui.is_enabled());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        theme::RADIUS_LG,
+        theme::mix(theme::surface(), theme::sunken(), hovered),
+        egui::Stroke::new(
+            1.0_f32,
+            theme::mix(theme::line(), theme::line_hover(), hovered),
+        ),
+    );
+    let tile = egui::Rect::from_min_size(rect.min + egui::vec2(14.0, 15.0), egui::vec2(32.0, 32.0));
+    theme::paint_icon_tile(painter, tile, recipe.icon, recipe.hue);
+    let left = tile.right() + 12.0;
+    let width = rect.right() - 34.0 - left;
+    for (y, text, font, color) in [
+        (
+            rect.top() + 14.0,
+            recipe.title,
+            theme::semibold(13.5),
+            theme::text(),
+        ),
+        (
+            rect.top() + 33.0,
+            recipe.detail,
+            egui::FontId::proportional(12.0),
+            theme::muted(),
+        ),
+    ] {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+        job.wrap.max_width = width;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+        painter.galley(egui::pos2(left, y), galley);
+    }
+    theme::paint_icon(
+        painter,
+        egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 18.0 + 2.0 * hovered, rect.center().y),
+            egui::vec2(12.0, 12.0),
+        ),
+        Icon::ChevronRight,
+        theme::mix(theme::faint(), theme::text_2(), hovered),
+    );
+    theme::focus_ring(ui, response.has_focus(), rect, theme::RADIUS_LG);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
 /// Green when the output is smaller, muted when it grew.
 fn size_change_color(before: u64, after: u64) -> Color32 {
     if after < before {
@@ -1547,17 +1693,6 @@ fn size_change(before: u64, after: u64) -> Option<String> {
     })
 }
 
-fn state_label(state: &JobState) -> &'static str {
-    match state {
-        JobState::Queued => "Queued",
-        JobState::Running => "Converting",
-        JobState::Validating => "Validating output",
-        JobState::Completed => "Verified",
-        JobState::Failed => "Failed",
-        JobState::Cancelled => "Cancelled",
-    }
-}
-
 const SUPPORTED_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "mov", "webm", "avi", "flv", "wmv", "ts", "m4v", "mpeg", "mpg", "vob", "ogv",
     "mp3", "m4a", "aac", "wav", "flac", "ogg", "aif", "aiff", "png", "jpg", "jpeg", "webp", "tif",
@@ -1586,83 +1721,6 @@ fn workflow_input(path: &Path) -> Option<WorkflowKind> {
     })
 }
 
-fn quiet_button(text: &str) -> egui::Button<'static> {
-    theme::small_button(text)
-}
-
-/// Selectable shortcut card on the Convert page.
-fn quick_card(
-    ui: &mut Ui,
-    icon: Icon,
-    hue: Color32,
-    title: &str,
-    detail: &str,
-    selected: bool,
-) -> bool {
-    let id = ui.next_auto_id();
-    let hovered = ui
-        .ctx()
-        .data(|data| data.get_temp::<bool>(id))
-        .unwrap_or(false);
-    let (fill, stroke) = if selected {
-        (
-            theme::surface(),
-            egui::Stroke::new(1.5_f32, theme::accent()),
-        )
-    } else if hovered {
-        (
-            theme::sunken(),
-            egui::Stroke::new(1.0_f32, theme::line_strong()),
-        )
-    } else {
-        (theme::surface(), egui::Stroke::new(1.0_f32, theme::line()))
-    };
-    let response = egui::Frame::none()
-        .fill(fill)
-        .stroke(stroke)
-        .rounding(theme::RADIUS + 2.0)
-        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                theme::icon_tile(ui, icon, hue, 34.0);
-                let width = (ui.available_width() - 26.0).max(40.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, 34.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.set_width(width);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(title)
-                                    .font(theme::semibold(13.5))
-                                    .color(theme::text()),
-                            )
-                            .truncate(true),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(detail).size(12.0).color(theme::muted()),
-                            )
-                            .truncate(true),
-                        );
-                    },
-                );
-                if selected {
-                    theme::icon(ui, Icon::Check, 14.0, theme::accent());
-                }
-            });
-        })
-        .response
-        .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(id, response.hovered()));
-    response.clicked()
-}
-
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -1682,120 +1740,380 @@ fn human_size(path: &Path) -> String {
 }
 
 fn file_kind(path: &Path) -> (Icon, Color32) {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if [
-        "png", "jpg", "jpeg", "webp", "tif", "tiff", "gif", "bmp", "heic", "heif",
-    ]
-    .contains(&extension.as_str())
-    {
-        (Icon::Image, theme::hue_image())
-    } else if ["mp3", "m4a", "aac", "wav", "flac", "ogg", "aif", "aiff"]
-        .contains(&extension.as_str())
-    {
-        (Icon::Audio, theme::hue_audio())
-    } else {
-        (Icon::Video, theme::hue_video())
+    match MediaKind::of(path) {
+        MediaKind::Image => (Icon::Image, theme::hue_image()),
+        MediaKind::Audio => (Icon::Audio, theme::hue_audio()),
+        MediaKind::Video => (Icon::Video, theme::hue_video()),
     }
 }
 
-/// Height of one row in the selected-files list (`show_rows` relies on it).
-const FILE_ROW_HEIGHT: f32 = 52.0;
+/// Height of one row in the file table (`show_rows` relies on it).
+const FILE_ROW_HEIGHT: f32 = 60.0;
+/// Width of the result column at the right of each row.
+const STATUS_WIDTH: f32 = 196.0;
 
-/// One selected input: thumbnail, name, media facts and a remove button.
-/// Returns true when the row asks to be removed.
-fn file_row(ui: &mut Ui, path: &Path, preview: &Preview) -> bool {
+/// One file: thumbnail, name and facts, then where it stands. Before a run
+/// that is the planned format; during one, its progress; afterwards, the
+/// verified size change or the error. Returns true when the row asks to be
+/// removed.
+fn file_row(
+    ui: &mut Ui,
+    path: &Path,
+    preview: &Preview,
+    entry: Option<&QueueEntry>,
+    format: TargetFormat,
+    editable: bool,
+) -> bool {
     let width = ui.available_width();
-    let (rect, response) =
+    let (rect, _) =
         ui.allocate_exact_size(egui::vec2(width, FILE_ROW_HEIGHT), egui::Sense::hover());
-    ui.painter().rect_filled(
-        rect,
-        theme::RADIUS,
-        if response.hovered() {
-            theme::hover()
-        } else {
-            theme::sunken()
-        },
+    let hovered = ui.rect_contains_pointer(rect);
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(
+            rect.shrink2(egui::vec2(0.0, 2.0)),
+            theme::RADIUS,
+            theme::sunken(),
+        );
+    }
+    painter.line_segment(
+        [
+            rect.left_bottom() + egui::vec2(8.0, -0.5),
+            rect.right_bottom() + egui::vec2(-8.0, -0.5),
+        ],
+        egui::Stroke::new(1.0_f32, theme::line().gamma_multiply(0.7)),
     );
     let thumb = egui::Rect::from_min_size(
-        rect.min + egui::vec2(10.0, (FILE_ROW_HEIGHT - 32.0) / 2.0),
-        egui::vec2(44.0, 32.0),
+        rect.min + egui::vec2(8.0, (FILE_ROW_HEIGHT - 40.0) / 2.0),
+        egui::vec2(56.0, 40.0),
     );
     paint_thumbnail(ui, thumb, path, preview, 6.0);
+
+    let state = entry.map(|entry| entry.state);
+    let status = egui::Rect::from_min_max(
+        egui::pos2(rect.right() - STATUS_WIDTH - 8.0, rect.top()),
+        egui::pos2(rect.right() - 8.0, rect.bottom()),
+    );
     let text = egui::Rect::from_min_max(
-        egui::pos2(thumb.right() + 12.0, rect.top() + 8.0),
-        egui::pos2(rect.right() - 46.0, rect.bottom() - 6.0),
+        egui::pos2(thumb.right() + 14.0, rect.top() + 11.0),
+        egui::pos2(status.left() - 16.0, rect.bottom() - 8.0),
     );
     // Child layouts place widgets inside the row without moving the list's
     // cursor (`ui.put` would), and get per-file ids.
     let mut labels =
         ui.child_ui_with_id_source(text, egui::Layout::top_down(egui::Align::Min), (path, 0));
-    labels.spacing_mut().item_spacing.y = 1.0;
+    labels.spacing_mut().item_spacing.y = 2.0;
     labels
         .add(
             egui::Label::new(
                 RichText::new(file_name(path))
-                    .font(theme::semibold(13.0))
+                    .font(theme::semibold(13.5))
                     .color(theme::text()),
             )
             .truncate(true),
         )
         .on_hover_text(path.display().to_string());
-    let mut facts = vec![extension_label(path)];
-    facts.extend(preview.summary().and_then(preview::summary_label));
-    facts.push(human_size(path));
-    labels.add(
-        egui::Label::new(
-            RichText::new(facts.join(" · "))
-                .size(11.5)
-                .color(theme::muted()),
-        )
-        .truncate(true),
-    );
-    let button = egui::Rect::from_center_size(
-        egui::pos2(rect.right() - 24.0, rect.center().y),
-        egui::vec2(28.0, 28.0),
-    );
-    ui.child_ui_with_id_source(button, egui::Layout::top_down(egui::Align::Min), (path, 1))
-        .add(theme::IconButton::new(Icon::Close))
-        .on_hover_text("Remove from the list")
-        .clicked()
+    let (detail, color, tooltip) = match (state, entry) {
+        (Some(JobState::Failed), Some(entry)) => (
+            shorten(&entry.message, 160),
+            theme::danger(),
+            Some(entry.message.clone()),
+        ),
+        (Some(JobState::Running | JobState::Validating), Some(entry))
+            if !entry.message.is_empty() =>
+        {
+            (format!("{}…", entry.message), theme::accent(), None)
+        }
+        (Some(JobState::Completed), Some(entry)) => (
+            format!("Saved as {}", file_name(&entry.output)),
+            theme::muted(),
+            Some(format!("Verified output: {}", entry.output.display())),
+        ),
+        _ => {
+            let mut facts = vec![extension_label(path)];
+            facts.extend(preview.summary().and_then(preview::summary_label));
+            facts.push(human_size(path));
+            (facts.join(" · "), theme::muted(), None)
+        }
+    };
+    let response =
+        labels.add(egui::Label::new(RichText::new(detail).size(12.0).color(color)).truncate(true));
+    if let Some(tooltip) = tooltip {
+        response.on_hover_text(tooltip);
+    }
+
+    let painter = ui.painter().clone();
+    let painter = &painter;
+    let y = status.center().y;
+    let right = status.right();
+    let mut removed = false;
+    match (state, entry) {
+        (Some(JobState::Running | JobState::Validating), Some(entry)) => {
+            let percent = format!("{:.0}%", entry.progress * 100.0);
+            painter.text(
+                egui::pos2(right, y),
+                egui::Align2::RIGHT_CENTER,
+                &percent,
+                theme::semibold(12.0),
+                theme::text_2(),
+            );
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(status.left(), y - 3.0),
+                egui::pos2(right - 40.0, y + 3.0),
+            );
+            paint_progress(painter, bar, entry.progress, theme::accent());
+            ui.ctx().request_repaint();
+        }
+        (Some(JobState::Queued), _) => {
+            let galley = painter.layout_no_wrap(
+                "Waiting".into(),
+                egui::FontId::proportional(12.5),
+                theme::muted(),
+            );
+            let at = egui::pos2(right - galley.size().x, y - galley.size().y / 2.0);
+            theme::paint_icon(
+                painter,
+                egui::Rect::from_center_size(
+                    at + egui::vec2(-10.0, galley.size().y / 2.0),
+                    egui::vec2(12.0, 12.0),
+                ),
+                Icon::Clock,
+                theme::faint(),
+            );
+            painter.galley(at, galley);
+        }
+        (Some(JobState::Completed), Some(entry)) => {
+            // Shortcuts appear on hover, as in Finder's and Linear's lists.
+            if hovered {
+                let actions = egui::Rect::from_min_max(
+                    egui::pos2(right - 64.0, y - 14.0),
+                    egui::pos2(right, y + 14.0),
+                );
+                let mut buttons = ui.child_ui_with_id_source(
+                    actions,
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    (path, 1),
+                );
+                buttons.spacing_mut().item_spacing.x = 4.0;
+                if buttons
+                    .add(theme::IconButton::new(Icon::External))
+                    .on_hover_text("Open with the default app")
+                    .clicked()
+                {
+                    if let Err(error) = os::open(&entry.output) {
+                        toast::error(ui.ctx(), format!("Could not open the file: {error}"));
+                    }
+                }
+                if buttons
+                    .add(theme::IconButton::new(Icon::Folder))
+                    .on_hover_text(os::reveal_label())
+                    .clicked()
+                {
+                    if let Err(error) = os::reveal(&entry.output) {
+                        toast::error(ui.ctx(), format!("Could not open the folder: {error}"));
+                    }
+                }
+            } else {
+                theme::paint_icon(
+                    painter,
+                    egui::Rect::from_center_size(
+                        egui::pos2(right - 8.0, y),
+                        egui::vec2(15.0, 15.0),
+                    ),
+                    Icon::CheckCircle,
+                    theme::success(),
+                );
+            }
+            let text_right = right - if hovered { 72.0 } else { 26.0 };
+            if let Some((before, after)) = entry.sizes {
+                let change = size_change(before, after).unwrap_or_default();
+                let galley = painter.layout_no_wrap(
+                    change,
+                    theme::semibold(12.5),
+                    size_change_color(before, after),
+                );
+                let change_width = galley.size().x;
+                painter.galley(
+                    egui::pos2(text_right - change_width, y - galley.size().y / 2.0),
+                    galley,
+                );
+                painter.text(
+                    egui::pos2(text_right - change_width - 8.0, y),
+                    egui::Align2::RIGHT_CENTER,
+                    size_label(after),
+                    egui::FontId::proportional(12.5),
+                    theme::text_2(),
+                );
+            } else {
+                painter.text(
+                    egui::pos2(text_right, y),
+                    egui::Align2::RIGHT_CENTER,
+                    "Verified",
+                    theme::semibold(12.5),
+                    theme::success(),
+                );
+            }
+        }
+        (Some(JobState::Failed), _) => {
+            painter.text(
+                egui::pos2(right - 22.0, y),
+                egui::Align2::RIGHT_CENTER,
+                "Failed",
+                theme::semibold(12.5),
+                theme::danger(),
+            );
+            theme::paint_icon(
+                painter,
+                egui::Rect::from_center_size(egui::pos2(right - 8.0, y), egui::vec2(14.0, 14.0)),
+                Icon::Alert,
+                theme::danger(),
+            );
+        }
+        (Some(_), _) => {
+            painter.text(
+                egui::pos2(right, y),
+                egui::Align2::RIGHT_CENTER,
+                "Cancelled",
+                egui::FontId::proportional(12.5),
+                theme::muted(),
+            );
+        }
+        (None, _) => {
+            // Not converted yet: show where it is headed, and let it go.
+            let fits = MediaKind::of(path).accepts(format);
+            let label = format.to_string().to_uppercase();
+            let galley = painter.layout_no_wrap(
+                label,
+                theme::semibold(11.5),
+                if fits {
+                    theme::text_2()
+                } else {
+                    theme::warning()
+                },
+            );
+            let pill_right = right - 36.0;
+            let pill = egui::Rect::from_min_max(
+                egui::pos2(pill_right - galley.size().x - 16.0, y - 11.0),
+                egui::pos2(pill_right, y + 11.0),
+            );
+            painter.rect(
+                pill,
+                11.0,
+                if fits {
+                    theme::surface()
+                } else {
+                    theme::warning_soft()
+                },
+                egui::Stroke::new(
+                    1.0_f32,
+                    if fits {
+                        theme::line()
+                    } else {
+                        theme::warning_soft()
+                    },
+                ),
+            );
+            painter.galley(
+                egui::pos2(pill.left() + 8.0, y - galley.size().y / 2.0),
+                galley,
+            );
+            theme::paint_icon(
+                painter,
+                egui::Rect::from_center_size(
+                    egui::pos2(pill.left() - 14.0, y),
+                    egui::vec2(12.0, 12.0),
+                ),
+                Icon::Arrow,
+                theme::faint(),
+            );
+            if hovered && editable {
+                let button = egui::Rect::from_center_size(
+                    egui::pos2(right - 12.0, y),
+                    egui::vec2(28.0, 28.0),
+                );
+                removed = ui
+                    .child_ui_with_id_source(
+                        button,
+                        egui::Layout::top_down(egui::Align::Min),
+                        (path, 2),
+                    )
+                    .add(theme::IconButton::new(Icon::Close))
+                    .on_hover_text("Remove from the list")
+                    .clicked();
+            }
+        }
+    }
+    removed
 }
 
-/// A file's thumbnail, centre-cropped to `rect`, or its type icon on a tinted
-/// tile while the preview loads or when there is none.
-fn paint_thumbnail(ui: &Ui, rect: egui::Rect, path: &Path, preview: &Preview, rounding: f32) {
-    if let Some(texture) = preview.thumbnail() {
-        let [width, height] = texture.size().map(|side| side.max(1) as f32);
-        // Thumbnails are made for 44×32; crop the sides for other shapes.
-        let visible = (rect.aspect_ratio() * height / width).min(1.0);
-        let uv = egui::Rect::from_min_max(
-            egui::pos2((1.0 - visible) / 2.0, 0.0),
-            egui::pos2((1.0 + visible) / 2.0, 1.0),
-        );
-        egui::Image::from_texture(texture)
-            .uv(uv)
-            .rounding(rounding)
-            .paint_at(ui, rect);
-        ui.painter().rect_stroke(
-            rect,
-            rounding,
-            egui::Stroke::new(1.0_f32, theme::line().gamma_multiply(0.8)),
-        );
+/// A quiet dashed row under the list: another way in for more files.
+fn add_more_row(ui: &mut Ui, editable: bool) -> bool {
+    let sense = if editable {
+        egui::Sense::click()
     } else {
-        let (icon, hue) = file_kind(path);
-        ui.painter().rect_filled(rect, rounding, theme::wash(hue));
-        let glyph = (rect.height() * 0.5).min(16.0);
-        theme::paint_icon(
-            ui.painter(),
-            egui::Rect::from_center_size(rect.center(), egui::vec2(glyph, glyph)),
-            icon,
-            hue,
-        );
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), sense);
+    let hovered = response.hovered() && editable;
+    let dropping = editable && ui.ctx().input(|input| !input.raw.hovered_files.is_empty());
+    let painter = ui.painter();
+    if hovered || dropping {
+        painter.rect_filled(rect, theme::RADIUS, theme::sunken());
     }
+    theme::dashed_rect(
+        painter,
+        rect.shrink(0.5),
+        theme::RADIUS,
+        egui::Stroke::new(
+            1.0_f32,
+            if dropping {
+                theme::accent()
+            } else if hovered {
+                theme::line_hover()
+            } else {
+                theme::line_strong()
+            },
+        ),
+    );
+    let color = if hovered {
+        theme::text_2()
+    } else {
+        theme::muted()
+    };
+    let galley = painter.layout_no_wrap(
+        "Add more files, or drop them anywhere".into(),
+        egui::FontId::proportional(12.5),
+        color,
+    );
+    let width = galley.size().x + 20.0;
+    let left = rect.center().x - width / 2.0;
+    theme::paint_icon(
+        painter,
+        egui::Rect::from_center_size(
+            egui::pos2(left + 6.0, rect.center().y),
+            egui::vec2(12.0, 12.0),
+        ),
+        Icon::Add,
+        color,
+    );
+    painter.galley(
+        egui::pos2(left + 20.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+    );
+    if editable {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("Add files  {}", theme::shortcut_label("O")))
+            .clicked()
+    } else {
+        false
+    }
+}
+
+/// A file's thumbnail, or its type icon while the preview loads.
+fn paint_thumbnail(ui: &Ui, rect: egui::Rect, path: &Path, preview: &Preview, rounding: f32) {
+    let (icon, hue) = file_kind(path);
+    preview::paint(ui, rect, preview, icon, hue, rounding);
 }
 
 fn shorten(text: &str, max_chars: usize) -> String {

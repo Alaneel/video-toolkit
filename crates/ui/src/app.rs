@@ -5,6 +5,7 @@ use file_workflows::WorkflowKind;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::editor::{self, Editor};
 use crate::palette::{Command, Palette};
 use crate::toast;
 
@@ -87,8 +88,10 @@ pub struct VideoToolKitApp {
     palette: Palette,
     /// Window title last sent, which shows conversion progress.
     title: String,
-    /// Measured each frame; toasts sit just above the status bar.
-    status_bar_height: f32,
+    /// Large thumbnails for the editors' source cards.
+    editor_previews: crate::preview::Previews,
+    /// The editor that started the last job, which owns the shared status.
+    last_editor: Option<Tab>,
 }
 
 /// What a command palette entry does.
@@ -115,16 +118,16 @@ const PAGES: [(Tab, Icon, &str, &str); 8] = [
         "home files queue formats",
     ),
     (
-        Tab::Workflows,
-        Icon::Document,
-        "File tools",
-        "pdf subtitles documents downloads",
-    ),
-    (
         Tab::Editors,
         Icon::Scissors,
-        "Editors",
-        "clip gif split merge trim",
+        "Tools",
+        "editors clip gif split merge trim pdf subtitles documents downloads",
+    ),
+    (
+        Tab::Workflows,
+        Icon::Document,
+        "PDF and document tools",
+        "file tools pdf subtitles documents downloads",
     ),
     (
         Tab::Agent,
@@ -202,7 +205,8 @@ impl VideoToolKitApp {
                 palette
             },
             title: APP_TITLE.to_string(),
-            status_bar_height: 44.0,
+            editor_previews: crate::preview::Previews::with_size(480, 270),
+            last_editor: None,
         }
     }
 }
@@ -220,10 +224,9 @@ fn install_hint(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Pages reachable with ⌘1…⌘7 (Ctrl elsewhere), in sidebar order.
-const PAGE_SHORTCUTS: [Tab; 7] = [
+/// Pages reachable with ⌘1…⌘6 (Ctrl elsewhere), in sidebar order.
+const PAGE_SHORTCUTS: [Tab; 6] = [
     Tab::Convert,
-    Tab::Workflows,
     Tab::Editors,
     Tab::Agent,
     Tab::Batch,
@@ -306,6 +309,7 @@ impl VideoToolKitApp {
         matches!(
             self.active_tab,
             Tab::Editors
+                | Tab::Workflows
                 | Tab::Clipper
                 | Tab::GifConverter
                 | Tab::GifTransparency
@@ -316,10 +320,18 @@ impl VideoToolKitApp {
 
     /// Load files passed on the command line (`video-toolkit open …`).
     pub fn with_files(mut self, files: Vec<std::path::PathBuf>) -> Self {
-        if !files.is_empty() {
-            self.active_tab = Tab::Convert;
-            self.convert_tab.add_paths(files);
+        if files.is_empty() {
+            return self;
         }
+        // A capture run that opens an editor page hands the files to it.
+        let tab = self.active_tab;
+        if let Some((_, _, editor)) = self.editor_for(tab) {
+            if editor.accept_drop(&files) {
+                return self;
+            }
+        }
+        self.active_tab = Tab::Convert;
+        self.convert_tab.add_paths(files);
         self
     }
 
@@ -343,7 +355,7 @@ impl VideoToolKitApp {
         if palette_key && pressed(Key::K) {
             self.palette.toggle();
         }
-        // `/` jumps to the Convert search, as on GitHub and YouTube.
+        // `/` opens search too, as on GitHub and YouTube.
         if !self.palette.is_open() && !ctx.wants_keyboard_input() {
             let slash = ctx.input_mut(|input| {
                 let before = input.events.len();
@@ -353,8 +365,7 @@ impl VideoToolKitApp {
                 input.events.len() != before
             });
             if slash {
-                self.active_tab = Tab::Convert;
-                self.convert_tab.focus_search();
+                self.palette.open("");
             }
         }
         if matches!(self.active_tab, Tab::Convert)
@@ -371,7 +382,6 @@ impl VideoToolKitApp {
             Key::Num4,
             Key::Num5,
             Key::Num6,
-            Key::Num7,
         ];
         for (key, tab) in digits.into_iter().zip(PAGE_SHORTCUTS.iter()) {
             if pressed(key) {
@@ -391,7 +401,7 @@ impl VideoToolKitApp {
     }
 
     /// Files dropped on a page without its own drop zone open in Convert,
-    /// which forwards PDFs, subtitles and documents to File tools.
+    /// which forwards PDFs, subtitles and documents to their Tools studio.
     fn route_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<std::path::PathBuf> = ctx.input(|input| {
             input
@@ -410,6 +420,12 @@ impl VideoToolKitApp {
                 "Finish or cancel the running task before adding files.",
             );
             return;
+        }
+        let tab = self.active_tab;
+        if let Some((_, _, editor)) = self.editor_for(tab) {
+            if editor.accept_drop(&dropped) {
+                return;
+            }
         }
         self.active_tab = Tab::Convert;
         self.convert_tab.add_paths(dropped);
@@ -568,7 +584,7 @@ impl VideoToolKitApp {
                 Command::new(
                     format!("tool:{:?}", tool.kind).to_lowercase(),
                     tool.title,
-                    "File tools",
+                    "Files and documents",
                     studio.icon(),
                     Action::Tool(tool.kind),
                 )
@@ -583,7 +599,7 @@ impl VideoToolKitApp {
                 Command::new(
                     format!("editor:{}", tool.tab.key()),
                     tool.title,
-                    "Editors",
+                    "Edit video",
                     tool.icon,
                     Action::Go(tool.tab),
                 )
@@ -749,8 +765,12 @@ impl VideoToolKitApp {
             match self.active_tab {
                 Tab::Workflows => format!("Adds to {}.", self.workflow_tab.studio_title()),
                 Tab::Convert => {
-                    "Adds to Convert. PDFs, subtitles and documents open in File tools.".into()
+                    "Adds to Convert. PDFs, subtitles and documents open in Tools.".into()
                 }
+                Tab::Clipper | Tab::GifConverter | Tab::Splitter | Tab::Merger => {
+                    "Sets the source. Other files open in Convert.".into()
+                }
+                Tab::GifTransparency => "Adds GIFs, or a folder of them.".into(),
                 _ => "Opens Convert with these files.".into(),
             }
         };
@@ -849,8 +869,7 @@ impl VideoToolKitApp {
                 "Create",
                 &[
                     (Tab::Convert, Icon::Home, "Convert"),
-                    (Tab::Workflows, Icon::Document, "File tools"),
-                    (Tab::Editors, Icon::Scissors, "Editors"),
+                    (Tab::Editors, Icon::Scissors, "Tools"),
                     (Tab::Agent, Icon::Sparkle, "Video Agent"),
                 ],
             ),
@@ -886,42 +905,8 @@ impl VideoToolKitApp {
             ui.add_space(18.0);
         }
 
-        ui.add_space((ui.available_height() - 108.0).max(8.0));
-        let (color, title, body) = if self.ffmpeg_available {
-            (
-                theme::success(),
-                "Engines ready",
-                "FFmpeg found on this device",
-            )
-        } else {
-            (
-                theme::warning(),
-                "FFmpeg missing",
-                "Install it to convert media",
-            )
-        };
-        let response = egui::Frame::none()
-            .fill(theme::surface())
-            .stroke(Stroke::new(1.0_f32, theme::line()))
-            .rounding(theme::RADIUS + 2.0)
-            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.spacing_mut().interact_size.y = 16.0;
-                theme::status_dot(ui, color, title);
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    ui.label(RichText::new(body).size(11.5).color(theme::muted()));
-                });
-            })
-            .response
-            .interact(Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Open engine settings");
-        if response.clicked() {
-            self.active_tab = Tab::Settings;
-        }
+        ui.add_space((ui.available_height() - 112.0).max(8.0));
+        self.status_card(ui);
         ui.add_space(8.0);
         if nav_item(
             ui,
@@ -934,29 +919,46 @@ impl VideoToolKitApp {
         }
     }
 
+    /// The Tools library: focused video editors, then the PDF, subtitle,
+    /// document and download studios.
     fn editors(&mut self, ui: &mut egui::Ui) {
         theme::page_header(
             ui,
             None,
-            "Editors",
-            "Focused tools for cutting, looping and combining media.",
+            "Tools",
+            "Focused editors for video, and helpers for PDFs, subtitles and documents.",
         );
-        theme::overline(ui, "Media");
-        ui.add_space(2.0);
         let mut chosen = None;
-        let columns = if ui.available_width() > 900.0 { 3 } else { 2 };
-        for row in EDITOR_TOOLS.chunks(columns) {
-            ui.columns(columns, |cols| {
-                for (col, tool) in cols.iter_mut().zip(row) {
-                    if tool_card(col, tool.icon, (tool.hue)(), tool.title, tool.description) {
-                        chosen = Some(tool.tab);
+        let columns = ((ui.available_width() + 12.0) / 300.0)
+            .floor()
+            .clamp(1.0, 3.0) as usize;
+        let grid = |ui: &mut egui::Ui, cards: &[(Icon, Color32, &str, &str)]| {
+            let mut picked = None;
+            for (row_index, row) in cards.chunks(columns).enumerate() {
+                ui.columns(columns, |cols| {
+                    for (index, (col, (icon, hue, title, description))) in
+                        cols.iter_mut().zip(row).enumerate()
+                    {
+                        if tool_card(col, *icon, *hue, title, description) {
+                            picked = Some(row_index * columns + index);
+                        }
                     }
-                }
-            });
-            ui.add_space(4.0);
+                });
+                ui.add_space(4.0);
+            }
+            picked
+        };
+        theme::overline(ui, "Edit video");
+        ui.add_space(2.0);
+        let media: Vec<_> = EDITOR_TOOLS
+            .iter()
+            .map(|tool| (tool.icon, (tool.hue)(), tool.title, tool.description))
+            .collect();
+        if let Some(index) = grid(ui, &media) {
+            chosen = Some(EDITOR_TOOLS[index].tab);
         }
-        ui.add_space(18.0);
-        theme::overline(ui, "Documents and files");
+        ui.add_space(20.0);
+        theme::overline(ui, "Files and documents");
         ui.add_space(2.0);
         let studios = [
             Studio::Pdf,
@@ -964,24 +966,45 @@ impl VideoToolKitApp {
             Studio::Documents,
             Studio::Downloads,
         ];
-        let columns = if ui.available_width() > 900.0 { 4 } else { 2 };
-        for row in studios.chunks(columns) {
-            ui.columns(columns, |cols| {
-                for (col, studio) in cols.iter_mut().zip(row) {
-                    if tool_card(
-                        col,
-                        studio.icon(),
-                        studio.color(),
-                        studio.title(),
-                        studio.blurb(),
-                    ) {
-                        self.workflow_tab.open(studio.default_kind(), Vec::new());
-                        chosen = Some(Tab::Workflows);
-                    }
-                }
-            });
-            ui.add_space(4.0);
+        let files: Vec<_> = studios
+            .iter()
+            .map(|studio| {
+                (
+                    studio.icon(),
+                    studio.color(),
+                    studio.title(),
+                    studio.blurb(),
+                )
+            })
+            .collect();
+        if let Some(index) = grid(ui, &files) {
+            self.workflow_tab
+                .open(studios[index].default_kind(), Vec::new());
+            chosen = Some(Tab::Workflows);
         }
+        ui.add_space(20.0);
+        theme::well().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::icon(ui, Icon::Search, 14.0, theme::muted());
+                ui.label(
+                    RichText::new("Looking for something specific? Search every tool and format.")
+                        .size(12.5)
+                        .color(theme::text_2()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(theme::small_button(format!(
+                            "Search  {}",
+                            theme::shortcut_label("K")
+                        )))
+                        .clicked()
+                    {
+                        self.palette.open("");
+                    }
+                });
+            });
+        });
         if let Some(tab) = chosen {
             self.active_tab = tab;
         }
@@ -1205,28 +1228,76 @@ impl VideoToolKitApp {
         });
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.set_min_height(22.0);
-            theme::status_dot(ui, theme::success(), "Processing stays on this device");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let status = self.status.lock().unwrap().clone();
-                let color = if status.starts_with("Error") || status.starts_with("Cannot") {
-                    theme::danger()
-                } else {
-                    theme::muted()
-                };
-                ui.add(
-                    egui::Label::new(RichText::new(status).size(12.0).color(color)).truncate(true),
-                );
-                if *self.processing.lock().unwrap()
-                    || self.convert_tab.is_running()
-                    || self.workflow_tab.is_running()
-                {
-                    ui.add(egui::Spinner::new().size(12.0).color(theme::accent()));
-                }
+    /// Sidebar footer: engine health, then what the app is doing. It
+    /// replaces a status bar, so the latest status is never more than a
+    /// glance away. Click it for engine settings.
+    fn status_card(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy();
+        let status = self.status.lock().unwrap().clone();
+        let failed = status.starts_with("Error") || status.starts_with("Cannot");
+        let (dot, title) = if busy {
+            (theme::accent(), "Working")
+        } else if !self.ffmpeg_available {
+            (theme::warning(), "FFmpeg missing")
+        } else if failed {
+            (theme::danger(), "Needs attention")
+        } else {
+            (theme::success(), "Engines ready")
+        };
+        let detail = if !busy && !failed && !self.ffmpeg_available {
+            "Install it to convert media".to_string()
+        } else if status == "Ready" {
+            "Everything runs on this device".to_string()
+        } else {
+            status.clone()
+        };
+        let response = egui::Frame::none()
+            .fill(theme::mix(theme::bg(), theme::text(), 0.035))
+            .rounding(theme::RADIUS + 2.0)
+            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().interact_size.y = 16.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if busy {
+                        ui.add(egui::Spinner::new().size(10.0).color(dot));
+                    } else {
+                        let (rect, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(rect.center(), 5.5, dot.gamma_multiply(0.2));
+                        ui.painter().circle_filled(rect.center(), 3.0, dot);
+                    }
+                    ui.label(
+                        RichText::new(title)
+                            .font(theme::semibold(12.5))
+                            .color(theme::text()),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(18.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(&detail).size(11.5).color(if failed {
+                            theme::danger()
+                        } else {
+                            theme::muted()
+                        }))
+                        .truncate(true),
+                    );
+                });
+            })
+            .response
+            .interact(Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if detail == status {
+                format!("{status}\nClick for engine settings")
+            } else {
+                "Open engine settings".to_string()
             });
-        });
+        if response.clicked() {
+            self.active_tab = Tab::Settings;
+        }
     }
 
     fn tool_page(&mut self, ui: &mut egui::Ui) {
@@ -1237,10 +1308,10 @@ impl VideoToolKitApp {
             .show(ui, |ui| {
                 egui::Frame::none()
                     .inner_margin(egui::Margin {
-                        left: 40.0,
-                        right: 40.0,
-                        top: 32.0,
-                        bottom: 40.0,
+                        left: 32.0,
+                        right: 32.0,
+                        top: 28.0,
+                        bottom: 32.0,
                     })
                     .show(ui, |ui| {
                         if !enabled {
@@ -1260,46 +1331,10 @@ impl VideoToolKitApp {
     }
 
     fn tool_page_body(&mut self, ui: &mut egui::Ui) {
-        let editor = |title: &str, description: &str, ui: &mut egui::Ui| {
-            theme::page_header(ui, Some("Editors"), title, description)
-        };
-        let mut back = false;
         match self.active_tab {
             Tab::Editors => self.editors(ui),
             Tab::Settings => self.settings(ui),
             Tab::Agent => self.agent(ui),
-            Tab::Clipper => {
-                back = editor("Clip video", "Choose the moments you want to keep.", ui);
-                theme::constrained(ui, theme::FORM_WIDTH, |ui| self.clipper_tab.ui(ui));
-            }
-            Tab::GifConverter => {
-                back = editor("Make a GIF", "A little motion, ready to share.", ui);
-                theme::constrained(ui, theme::FORM_WIDTH, |ui| self.gif_converter_tab.ui(ui));
-            }
-            Tab::GifTransparency => {
-                back = editor(
-                    "GIF transparency",
-                    "Give your animation a clean background.",
-                    ui,
-                );
-                theme::constrained(ui, theme::FORM_WIDTH, |ui| self.gif_transparency_tab.ui(ui));
-            }
-            Tab::Splitter => {
-                back = editor(
-                    "Split video",
-                    "One wide recording, several new perspectives.",
-                    ui,
-                );
-                theme::constrained(ui, theme::FORM_WIDTH, |ui| self.splitter_tab.ui(ui));
-            }
-            Tab::Merger => {
-                back = editor(
-                    "Merge media",
-                    "Bring the picture and soundtrack together.",
-                    ui,
-                );
-                theme::constrained(ui, theme::FORM_WIDTH, |ui| self.merger_tab.ui(ui));
-            }
             Tab::Batch => {
                 theme::page_header(
                     ui,
@@ -1327,9 +1362,74 @@ impl VideoToolKitApp {
                 );
                 self.plugins_tab.ui(ui);
             }
-            Tab::Convert | Tab::Workflows => {}
+            Tab::Convert
+            | Tab::Workflows
+            | Tab::Clipper
+            | Tab::GifConverter
+            | Tab::GifTransparency
+            | Tab::Splitter
+            | Tab::Merger => {}
         }
-        if back {
+    }
+
+    /// The editor behind a page, with its title and tagline.
+    fn editor_for(&mut self, tab: Tab) -> Option<(&'static str, &'static str, &mut dyn Editor)> {
+        Some(match tab {
+            Tab::Clipper => (
+                "Clip video",
+                "Choose the moments you want to keep.",
+                &mut self.clipper_tab as &mut dyn Editor,
+            ),
+            Tab::GifConverter => (
+                "Make a GIF",
+                "A little motion, ready to share.",
+                &mut self.gif_converter_tab,
+            ),
+            Tab::GifTransparency => (
+                "GIF transparency",
+                "Give your animation a clean background.",
+                &mut self.gif_transparency_tab,
+            ),
+            Tab::Splitter => (
+                "Split video",
+                "One wide recording, several new perspectives.",
+                &mut self.splitter_tab,
+            ),
+            Tab::Merger => (
+                "Merge media",
+                "Bring the picture and soundtrack together.",
+                &mut self.merger_tab,
+            ),
+            _ => return None,
+        })
+    }
+
+    /// An editor page: the source on the left, settings and the action in
+    /// the inspector.
+    fn editor_page(&mut self, ui: &mut egui::Ui) {
+        let tab = self.active_tab;
+        let busy = self.busy();
+        let status = self.status.lock().unwrap().clone();
+        let status = (self.last_editor == Some(tab) && !status.trim().is_empty()).then_some(status);
+        let mut previews = std::mem::take(&mut self.editor_previews);
+        let Some((title, description, editor)) = self.editor_for(tab) else {
+            self.editor_previews = previews;
+            return;
+        };
+        let response = editor::page(
+            ui,
+            title,
+            description,
+            editor,
+            &mut previews,
+            busy,
+            status.as_deref(),
+        );
+        self.editor_previews = previews;
+        if response.ran {
+            self.last_editor = Some(tab);
+        }
+        if response.back {
             self.active_tab = Tab::Editors;
         }
     }
@@ -1341,6 +1441,7 @@ impl eframe::App for VideoToolKitApp {
         theme::sync(ctx, self.system_theme);
         self.convert_tab.poll(ctx);
         self.workflow_tab.poll(ctx);
+        self.editor_previews.poll(ctx);
         if let Some(capture) = &mut self.capture {
             // Documentation shots wait for thumbnails; a still of an
             // auto-started queue also waits for it to finish.
@@ -1364,28 +1465,40 @@ impl eframe::App for VideoToolKitApp {
             .frame(
                 egui::Frame::none()
                     .fill(theme::bg())
-                    .inner_margin(egui::Margin::symmetric(14.0, 18.0))
-                    .stroke(Stroke::new(1.0_f32, theme::line())),
+                    .inner_margin(egui::Margin {
+                        left: 12.0,
+                        right: 10.0,
+                        top: 18.0,
+                        bottom: 12.0,
+                    }),
             )
             .show(ctx, |ui| self.sidebar(ui));
-        self.status_bar_height = egui::TopBottomPanel::bottom("status")
-            .show_separator_line(false)
+        egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(theme::surface())
-                    .stroke(Stroke::new(1.0_f32, theme::line()))
-                    .inner_margin(egui::Margin::symmetric(20.0, 7.0)),
+                    .fill(theme::bg())
+                    .inner_margin(egui::Margin {
+                        left: 0.0,
+                        right: theme::INSET,
+                        top: theme::INSET,
+                        bottom: theme::INSET,
+                    }),
             )
-            .show(ctx, |ui| self.status_bar(ui))
-            .response
-            .rect
-            .height();
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(theme::surface()))
-            .show(ctx, |ui| match self.active_tab {
-                Tab::Convert => self.convert_tab.ui(ui),
-                Tab::Workflows => self.workflow_tab.ui(ui),
-                _ => self.tool_page(ui),
+            .show(ctx, |ui| {
+                theme::content_panel(ui, |ui| match self.active_tab {
+                    Tab::Convert => self.convert_tab.ui(ui),
+                    Tab::Workflows => {
+                        if self.workflow_tab.ui(ui) {
+                            self.active_tab = Tab::Editors;
+                        }
+                    }
+                    Tab::Clipper
+                    | Tab::GifConverter
+                    | Tab::GifTransparency
+                    | Tab::Splitter
+                    | Tab::Merger => self.editor_page(ui),
+                    _ => self.tool_page(ui),
+                })
             });
         if !page_handles_drops {
             self.route_dropped_files(ctx);
@@ -1413,7 +1526,7 @@ impl eframe::App for VideoToolKitApp {
             }
         }
         self.update_title(ctx);
-        toast::show(ctx, SIDEBAR_WIDTH, self.status_bar_height);
+        toast::show(ctx, SIDEBAR_WIDTH, theme::INSET + 6.0);
     }
 }
 
@@ -1445,19 +1558,21 @@ fn nav_item(
     selected: bool,
     shortcut: Option<&str>,
 ) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, selected, label));
     let painter = ui.painter();
     if selected {
-        theme::paint_shadow(painter, rect, theme::RADIUS);
-        painter.rect(
+        painter.rect_filled(
             rect,
             theme::RADIUS,
-            theme::surface(),
-            Stroke::new(1.0_f32, theme::line()),
+            theme::mix(theme::bg(), theme::text(), 0.075),
         );
     } else if response.hovered() {
-        painter.rect_filled(rect, theme::RADIUS, theme::hover());
+        painter.rect_filled(
+            rect,
+            theme::RADIUS,
+            theme::mix(theme::bg(), theme::text(), 0.04),
+        );
     }
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 21.0, rect.center().y),
@@ -1504,6 +1619,7 @@ fn nav_item(
         .clicked()
 }
 
+/// A library entry: tinted icon, title and one or two lines of detail.
 fn tool_card(
     ui: &mut egui::Ui,
     symbol: Icon,
@@ -1511,63 +1627,56 @@ fn tool_card(
     title: &str,
     description: &str,
 ) -> bool {
-    let id = ui.next_auto_id();
-    let hovered = ui.ctx().animate_bool(
-        id,
-        ui.ctx()
-            .data(|data| data.get_temp::<bool>(id))
-            .unwrap_or(false),
-    );
-    let frame = egui::Frame::none()
-        .fill(theme::surface())
-        .stroke(Stroke::new(
-            1.0_f32,
-            if hovered > 0.0 {
-                theme::line_strong()
-            } else {
-                theme::line()
-            },
-        ))
-        .rounding(theme::RADIUS_LG)
-        .inner_margin(20.0)
-        .shadow(egui::epaint::Shadow {
-            extrusion: 10.0 * hovered,
-            color: Color32::from_black_alpha((14.0 * hovered) as u8),
-        })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(128.0);
-            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                theme::icon_tile(ui, symbol, hue, 36.0);
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(title)
-                        .font(theme::semibold(15.0))
-                        .color(theme::text()),
-                );
-                ui.add_space(-6.0);
-                ui.add(
-                    egui::Label::new(RichText::new(description).size(13.0).color(theme::muted()))
-                        .wrap(true),
-                );
-            });
-        });
-    let response = frame
-        .response
-        .interact(Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(id, response.hovered()));
-    if response.hovered() {
-        let r = response.rect;
-        theme::paint_icon(
-            ui.painter(),
-            egui::Rect::from_center_size(r.right_top() + vec2(-26.0, 30.0), vec2(14.0, 14.0)),
-            Icon::Arrow,
-            theme::faint(),
-        );
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 84.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, title));
+    let hovered = ui.ctx().animate_bool(response.id, response.hovered());
+    let painter = ui.painter();
+    if hovered > 0.0 {
+        theme::paint_shadow(painter, rect, theme::RADIUS_LG);
     }
-    response.clicked()
+    painter.rect(
+        rect,
+        theme::RADIUS_LG,
+        theme::surface(),
+        Stroke::new(
+            1.0_f32,
+            theme::mix(theme::line(), theme::line_hover(), hovered),
+        ),
+    );
+    let tile = egui::Rect::from_min_size(rect.min + vec2(16.0, 16.0), vec2(36.0, 36.0));
+    theme::paint_icon_tile(painter, tile, symbol, hue);
+    let text_left = tile.right() + 14.0;
+    let text_width = rect.right() - 36.0 - text_left;
+    painter.text(
+        egui::pos2(text_left, rect.top() + 17.0),
+        egui::Align2::LEFT_TOP,
+        title,
+        theme::semibold(14.0),
+        theme::text(),
+    );
+    let mut job = egui::text::LayoutJob::simple(
+        description.to_owned(),
+        egui::FontId::proportional(12.5),
+        theme::muted(),
+        text_width,
+    );
+    job.wrap.max_rows = 2;
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    painter.galley(egui::pos2(text_left, rect.top() + 38.0), galley);
+    theme::paint_icon(
+        painter,
+        egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 20.0 + 3.0 * hovered, rect.top() + 26.0),
+            vec2(13.0, 13.0),
+        ),
+        Icon::ChevronRight,
+        theme::mix(theme::faint(), theme::text_2(), hovered),
+    );
+    theme::focus_ring(ui, response.has_focus(), rect, theme::RADIUS_LG);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 #[cfg(test)]

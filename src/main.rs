@@ -32,7 +32,7 @@ enum Commands {
     /// Open the desktop app with files or folders loaded
     ///
     /// Media lands in Convert; PDFs, subtitles and documents open in their
-    /// File tools studio.
+    /// studio under Tools.
     Open {
         #[clap(required = true, num_args = 1..)]
         files: Vec<PathBuf>,
