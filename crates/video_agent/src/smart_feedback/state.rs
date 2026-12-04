@@ -820,6 +820,7 @@ mod tests {
                     uncertainty: "Not a playable or model-reviewed sample".into(),
                     evidence_ids: vec![],
                     human_modified: true,
+                    citation: None,
                 }],
                 summary: "MANUAL state fixture".into(),
                 audio_policy: AudioPolicy::Mute,
@@ -938,6 +939,7 @@ mod tests {
             status: "feedback_reserved".into(),
             decision: None,
             error: None,
+            transcripts: vec![],
         };
         task.model_calls.push(reservation.clone());
         task.usage.model_calls = 1;

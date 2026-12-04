@@ -26,6 +26,8 @@ All notable changes to Video Toolkit are documented here. The project follows [S
 - Store word-level transcripts (segment-level when the engine reports no token timestamps) as content-addressed task files journaled in `task.json`, bound to the source hash and engine identity. Transcription resumes, cancels and recovers interrupted publications like the other stages. Altered files are never read and are moved aside rather than overwritten.
 - Desktop **Speech transcript · local** card and `agent-task models`, `download-model`, `transcribe` and `transcript` commands.
 - Cloud consent wording now names transcript text. Consent granted under the older frame-only wording does not cover transcripts.
+- Transcript-aware planning (prompt `video-agent-vision-v5`): under consent that names transcript text, the model receives each source's transcript as word-indexed text with times (at most 2,000 words per request). Every proposed clip cites an inclusive word span bound to the transcript's SHA-256. Local validation refuses out-of-range spans, cited words outside the clip, speech left uncited and citations of transcripts that were not sent. Retry feedback carries only typed citation facts.
+- Review shows each clip's cited quote and its times, and warns when a human trim leaves cited words outside the clip. Model citations cannot be edited or attached to manual clips. `agent-task transcript` prints `plan_citations`. Plans without citations keep their digests.
 
 ### Reliability hardening
 

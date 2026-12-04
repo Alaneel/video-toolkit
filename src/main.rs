@@ -1222,7 +1222,10 @@ fn agent_discovery() -> serde_json::Value {
             "model_revision": video_agent::transcript::MODEL_REVISION,
             "timestamps": "word-level from engine token timestamps, else segment-level",
             "resumable": true, "cancellable": true,
-            "transcript_text_sent_to_model": "only under cloud consent whose wording names transcript text"},
+            "transcript_text_sent_to_model": "only under cloud consent whose wording names transcript text",
+            "maximum_transcript_words_per_request": video_agent::vision::MAX_REQUEST_TRANSCRIPT_WORDS,
+            "clip_citations": "inclusive word indices bound to the transcript digest; cited words must lie inside a model clip and a clip containing speech must cite",
+            "citation_validation": "deterministic and local"},
         "dependency_installation_checked": false,
         "preview": {"whole_plan": true, "requires_approval": false, "is_final_export": false,
             "maximum_duration_ms": MAX_PREVIEW_MS, "maximum_clip_count": MAX_CLIPS,
@@ -1339,8 +1342,17 @@ fn execute_agent_task(command: AgentTaskCommands) -> video_agent::Result<AgentTa
             (opened.transcribe(&engine, &cancel)?, workspace, false)
         }
         AgentTaskCommands::Transcript { workspace } => {
+            let transcripts = Workspace::read_transcripts(&workspace)?;
+            let quotes: Vec<_> = Workspace::read_cited_quotes(&workspace)?
+                .into_iter()
+                .map(|(clip_id, quote)| match quote {
+                    Ok(quote) => serde_json::json!(quote),
+                    Err(problem) => serde_json::json!({"clip_id": clip_id, "problem": problem}),
+                })
+                .collect();
             return AgentTaskOutput::report(serde_json::json!({
-                "transcripts": Workspace::read_transcripts(&workspace)?,
+                "plan_citations": quotes,
+                "transcripts": transcripts,
                 "verification": "file digests and source/engine binding checked; sources not re-hashed by this read-only command",
             }));
         }
@@ -2409,6 +2421,7 @@ mod cli_tests {
             status: "rejected".into(),
             decision: None,
             error: None,
+            transcripts: vec![],
         };
         let cases = [
             (

@@ -603,6 +603,7 @@ mod tests {
                 uncertainty: "Sparse image".into(),
                 evidence_ids: vec!["source-1-500".into()],
                 human_modified: false,
+                citation: None,
             }],
             summary: "No real semantic evaluation".into(),
             audio_policy: AudioPolicy::PreserveWithSilence,
@@ -689,6 +690,7 @@ mod tests {
                 reason: "A source sample supports this test interval".into(),
                 uncertainty: "Unobserved motion and audio".into(),
                 evidence_ids: vec!["source-1-500".into()],
+                transcript_citation: None,
             }],
         }
     }

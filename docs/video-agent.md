@@ -72,7 +72,22 @@ The stage extracts each audio-bearing source's first audio stream to 16 kHz mono
 
 Transcripts are content-addressed task files, `transcripts/<source-id>-<sha256>.json`, published without overwriting. Each record in `task.json` binds a file to its digest, source hash, engine and model. Every read checks the digest, the source and engine binding and the transcript's structure. The stage uses the same execution clock, process timeouts and cancellation as sampling. Cancel kills the running child; finished sources stay recorded and are skipped on resume. A transcript published just before an interruption is verified and adopted instead of being recognized again. A missing or altered file is dropped from the journal and transcribed again; an altered file at its own content address is moved aside, not overwritten. A task keeps one engine and model; to use another, create a new task. Sources without audio are recorded as such. The limit is four hours per source, within the task's process timeout (default 120 seconds, adjustable per task).
 
-**Cloud boundary.** Transcript text and word timestamps go to the vision model only under the same explicit cloud consent that covers frames, and only if that consent was granted under the current wording, which names transcript text. A task consented before this wording existed is treated as frame-only until you grant consent again. This build records and displays transcripts locally; transcript-aware planning, where proposed clips cite exact word spans, is the next stage of this work.
+**Cloud boundary.** Transcript text and word timestamps go to the vision model only under the same explicit cloud consent that covers frames, and only if that consent was granted under the current wording, which names transcript text. A task consented before this wording existed is treated as frame-only until you grant consent again. Revoking consent stops transcript text too.
+
+### Transcript-aware planning
+
+With that consent, `agent-task analyze` and the desktop **Analyze** step send each transcript alongside the frames (prompt `video-agent-vision-v5`). Every word is labelled with its index, and with its own start and end times when the request carries at most 800 words. Up to 2,000 words it carries word indices with segment times only. A source whose transcript would push a request past 2,000 words is not sent; the task history records that, and clips from that source need no citation. Source paths, source hashes and engine digests are never part of the request.
+
+Every proposed clip answers a `transcript_citation` field: the inclusive first and last word it is about, or null. Local checks, not the model, decide whether a proposal is accepted:
+
+- a citation must name words that exist in the transcript that was sent for that clip's source;
+- every cited word must lie wholly inside the clip;
+- a clip that contains a complete transcribed word must cite at least one;
+- a citation for a source whose transcript was not sent is refused.
+
+A refused proposal is recorded and not applied, like any other invalid proposal. The next explicit attempt tells the model only typed facts about it: the cited indices, whether they were in range and inside the clip, and how many complete words the clip contains. The model's prose is never echoed back.
+
+An accepted citation is stored in the plan with the transcript's SHA-256, so the approved digest covers it, and plans without citations keep their earlier JSON and digests. Review shows the quoted words beside each clip with their times. A human trim may leave cited words outside a clip; review then says so, and the citation stays as provenance. People cannot rewrite a model's citation or attach one to a manual clip. If the transcript changes or is no longer valid, the plan no longer validates. `agent-task transcript` also prints `plan_citations` with each clip's quote. Transcripts are machine speech recognition, so a quote can be wrong even when its citation is valid.
 
 ## Use the native workflow
 
@@ -137,7 +152,7 @@ cargo test --locked -p video_agent -- --ignored --test-threads=1 --nocapture
 python3 -m unittest discover -s evals/video-agent -p 'test_*.py' -v
 ```
 
-The ignored `real_whisper_transcribes_synthesized_speech_with_word_timestamps` test needs `whisper-cli`, an already downloaded model (`VIDEO_AGENT_TEST_SPEECH_MODEL`, default `base.en`) and macOS `say`. It never downloads a model. It also cancels a run while `whisper-cli` is working and checks that the process is gone and nothing was recorded. CI skips it because its runners have no whisper.cpp. It has passed locally on macOS Apple Silicon with Homebrew whisper.cpp 1.9.6 and `base.en`; that run checks transcription only, not planning or export with transcripts. Ordinary tests cover transcript storage, resume, cancellation, tamper handling and the whisper JSON parser with a labelled simulated engine.
+The ignored `real_whisper_transcribes_synthesized_speech_with_word_timestamps` test needs `whisper-cli`, an already downloaded model (`VIDEO_AGENT_TEST_SPEECH_MODEL`, default `base.en`) and macOS `say`. It never downloads a model. It also cancels a run while `whisper-cli` is working and checks that the process is gone and nothing was recorded. CI skips it because its runners have no whisper.cpp. It has passed locally on macOS Apple Silicon with Homebrew whisper.cpp 1.9.6 and `base.en`; that run checks transcription only, not planning or export with transcripts. Ordinary tests cover transcript storage, resume, cancellation, tamper handling and the whisper JSON parser with a labelled simulated engine, plus the transcript request payload, consent gating, every citation rejection, retry facts, citation provenance under human edits and quotes, with labelled simulated vision and speech.
 
 Scripted providers are labeled simulations. The public-material harness, frozen tasks, interval baseline and human rubric are in [the evaluation guide](../evals/video-agent/README.md). Legal source and attribution are documented there and in [the materials notes](video-agent-materials.md).
 

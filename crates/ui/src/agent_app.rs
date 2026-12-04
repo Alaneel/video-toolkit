@@ -1463,6 +1463,7 @@ impl VideoAgentApp {
         for index in 0..plan.clips.len() {
             let clip = &mut plan.clips[index];
             let source = task.assets.iter().find(|asset| asset.id == clip.source_id);
+            let quote = video_agent::workflow::cited_quote(&task, &self.transcripts, clip);
             ui.push_id(clip.id.clone(), |ui| {
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1503,6 +1504,43 @@ impl VideoAgentApp {
                                     .color(theme::muted()),
                             );
                             ui.label(&clip.reason);
+                            match &quote {
+                                Some(Ok(quote)) => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Says “{}”",
+                                            shorten(&quote.text, 400)
+                                        ))
+                                        .italics(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Cited transcript words {}–{} · {} → {} · local speech recognition, may contain errors",
+                                            quote.first_word,
+                                            quote.last_word,
+                                            timecode(quote.start_ms),
+                                            timecode(quote.end_ms)
+                                        ))
+                                        .small()
+                                        .color(theme::muted()),
+                                    );
+                                    if !quote.inside_clip {
+                                        ui.label(
+                                            RichText::new("Some cited words now fall outside this clip's in/out points.")
+                                                .small()
+                                                .color(theme::warning()),
+                                        );
+                                    }
+                                }
+                                Some(Err(problem)) => {
+                                    ui.label(
+                                        RichText::new(format!("Cited quote unavailable: {problem}. Re-run transcription."))
+                                            .small()
+                                            .color(theme::warning()),
+                                    );
+                                }
+                                None => {}
+                            }
                             ui.label(
                                 RichText::new(format!("Uncertainty: {}", clip.uncertainty))
                                     .small()
@@ -1868,7 +1906,7 @@ impl VideoAgentApp {
                         source_id: source.id.clone(), start_ms: start, end_ms: end,
                         reason: "MANUAL: selected by the user; not a model recommendation.".into(),
                         uncertainty: "Human-selected interval. No claim of AI observation outside recorded samples.".into(),
-                        evidence_ids: Vec::new(), human_modified: true,
+                        evidence_ids: Vec::new(), human_modified: true, citation: None,
                     });
                     *changed = true;
                 }
@@ -2459,6 +2497,14 @@ fn read_thumbnail(path: &Path) -> std::result::Result<image::DynamicImage, Strin
         .decode()
         .map_err(|error| format!("Preview unavailable: {error}"))
 }
+/// At most `limit` characters, cut on a character boundary with an ellipsis.
+fn shorten(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
 fn timecode(milliseconds: u64) -> String {
     format!(
         "{:02}:{:02}:{:02}.{:03}",
@@ -2543,6 +2589,7 @@ mod tests {
             uncertainty: "Not evaluated".into(),
             evidence_ids: vec![],
             human_modified: true,
+            citation: None,
         });
         assert!(!smart_run_allowed(&task, false, false, false));
         assert!(!smart_run_allowed(&task, false, false, true));

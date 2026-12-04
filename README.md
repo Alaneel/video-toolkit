@@ -218,6 +218,7 @@ Local footage → Timestamped frames → Draft clip plan → Human review → Ve
 ```
 
 - **Hear what is said, locally.** An optional whisper.cpp stage writes a word-timestamped transcript for each audio-bearing source. It runs on your machine, is checksum-bound to its model and source, and resumes or cancels like every other stage.
+- **Clips cite what is said.** With consent that names transcript text, each proposed clip cites the exact words it is about. Local checks require those words to exist and to fall inside the clip, and review shows the quote beside the clip.
 - **Observe what is there.** The storyboard records actual decoded timestamps and image identities. Only consented JPEG samples and bounded task metadata go to OpenAI; source video, audio and local paths stay local.
 - **Keep the model's authority small.** Planning can request an interval observation or propose clips; optional preview review can suggest an evidenced revision. Neither can approve a plan, export media, select filesystem paths or execute shell commands.
 - **Make the cut yours.** Play source intervals, trim, delete, reorder or add human-selected clips. Approval is tied to the saved plan's digest; an edit requires fresh approval.
@@ -230,7 +231,7 @@ Sparse frames do not establish unseen events or audio understanding. This is a b
 | Concern | Concrete design | Start here |
 | --- | --- | --- |
 | Model-to-action boundary | Two planning tools and one separate preview-review tool; deterministic validation; human-only adoption and export approval | [Vision backend](crates/video_agent/src/vision.rs) · [Review contract](crates/video_agent/src/review.rs) |
-| Local speech signal | Fixed `whisper-cli` invocation, consented and checksum-pinned model downloads, content-addressed resumable transcripts | [Transcript stage](crates/video_agent/src/transcript.rs) · [Speech guide](docs/video-agent.md#local-speech-transcription-optional) |
+| Local speech signal | Fixed `whisper-cli` invocation, consented and checksum-pinned model downloads, content-addressed resumable transcripts, deterministically validated word-span citations | [Transcript stage](crates/video_agent/src/transcript.rs) · [Speech guide](docs/video-agent.md#local-speech-transcription-optional) |
 | Recoverable execution | Atomic task state, process locks, write-ahead records and verified shard reuse | [Store](crates/video_agent/src/store.rs) · [Execution](crates/video_agent/src/execution.rs) |
 | Bounded local work | 1–4 frame-extraction workers, shared batch deadline and conservative interrupted-work accounting | [Batch coordinator](crates/video_agent/src/batch.rs) · [Budget semantics](docs/video-agent.md#state-cancellation-and-recovery) |
 | Preview-driven revisions | Real rendered observations, typed model reviews, evidenced revisions and resumable bounded rounds; separate human adoption and approval | [Feedback guide](docs/video-agent-feedback.md) · [Orchestrator](crates/video_agent/src/smart_feedback.rs) |

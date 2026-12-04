@@ -875,6 +875,7 @@ mod tests {
                     uncertainty: "No playable media or semantics were evaluated".into(),
                     evidence_ids: vec![],
                     human_modified: true,
+                    citation: None,
                 }],
                 summary: "MANUAL metadata fixture, not rendered".into(),
                 audio_policy: AudioPolicy::Mute,

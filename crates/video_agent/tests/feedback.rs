@@ -69,6 +69,7 @@ fn manual_plan(task: &Task, intervals: &[(usize, u64, u64)]) -> EditPlan {
                 uncertainty: "Synthetic colors establish order only, not semantic relevance".into(),
                 evidence_ids: vec![],
                 human_modified: true,
+                citation: None,
             })
             .collect(),
         summary: "MANUAL synthetic objective-feedback test".into(),

@@ -145,6 +145,7 @@ impl VisionProvider for Simulated {
                 status: "received".into(),
                 decision: Some(decision),
                 error: None,
+                transcripts: vec![],
             },
         })
     }
@@ -159,6 +160,7 @@ fn proposal(sample: &Sample) -> VisionDecision {
             reason: "Synthetic test pattern visible in the submitted sample".into(),
             uncertainty: "Only one sampled frame, not a complete event".into(),
             evidence_ids: vec![sample.id.clone()],
+            transcript_citation: None,
         }],
         summary: "SIMULATED workflow test, no semantic-quality evidence".into(),
     }
@@ -380,6 +382,7 @@ fn simulated_observe_propose_consent_provenance_and_budget() {
             reason: "Unsupported source interval".into(),
             uncertainty: "Unknown".into(),
             evidence_ids: vec!["source-1-3500".into()],
+            transcript_citation: None,
         }],
         summary: "invalid".into(),
     }]);
