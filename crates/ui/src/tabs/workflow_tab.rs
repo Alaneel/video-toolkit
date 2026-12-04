@@ -315,6 +315,8 @@ pub struct WorkflowTab {
     worker: Option<thread::JoinHandle<()>>,
     cancel: Option<CancelToken>,
     notice: Option<String>,
+    /// Set when the "Tools" breadcrumb is clicked; read by `ui`'s caller.
+    back: bool,
     status: Arc<Mutex<String>>,
     processing: Arc<Mutex<bool>>,
 }
@@ -338,6 +340,7 @@ impl WorkflowTab {
             worker: None,
             cancel: None,
             notice: None,
+            back: false,
             status,
             processing,
         }
@@ -446,7 +449,12 @@ impl WorkflowTab {
             let _ = worker.join();
         }
     }
-    pub fn ui(&mut self, ui: &mut Ui) {
+    /// Draw the studio. Returns true when its "Tools" breadcrumb was clicked.
+    ///
+    /// Same shape as Convert: the tool and its files on the left, an
+    /// inspector on the right with options, destination and activity, and
+    /// the Run button pinned to its foot.
+    pub fn ui(&mut self, ui: &mut Ui) -> bool {
         let editable = !self.is_running() && !*self.processing.lock().unwrap();
         if editable {
             let dropped = ui.ctx().input(|i| {
@@ -458,224 +466,245 @@ impl WorkflowTab {
             });
             self.import(dropped);
         }
-        egui::Frame::none()
-            .inner_margin(egui::Margin {
-                left: 0.0,
-                right: 32.0,
-                top: 0.0,
-                bottom: 0.0,
-            })
-            .show(ui, |ui| {
-                let width = ui.available_width();
-                let height = ui.available_height().max(240.0);
-                if width >= 760.0 {
-                    let queue_width = (width * 0.3).clamp(260.0, 320.0);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(width - queue_width, height),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(width - queue_width);
-                                self.scrolling_workspace(ui, editable, height);
-                            },
-                        );
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(queue_width, height),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(queue_width);
-                                ui.add_space(32.0);
-                                self.queue_ui(ui, height - 64.0);
-                            },
-                        );
-                    });
-                } else {
-                    // Narrow windows: one scrolling page, queue after the form.
-                    egui::ScrollArea::vertical()
-                        .id_source("workflow_narrow")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            self.workspace(ui, editable);
-                            egui::Frame::none()
-                                .inner_margin(egui::Margin {
-                                    left: 40.0,
-                                    right: 0.0,
-                                    top: 0.0,
-                                    bottom: 32.0,
-                                })
-                                .show(ui, |ui| self.queue_ui(ui, 380.0));
+        let full = ui.max_rect();
+        if full.width() >= 820.0 {
+            let split = full.right() - theme::INSPECTOR_WIDTH;
+            let main = egui::Rect::from_min_max(full.min, egui::pos2(split, full.bottom()));
+            let side = egui::Rect::from_min_max(egui::pos2(split, full.top()), full.max);
+            theme::paint_inspector(ui.painter(), side);
+            let mut main_ui = ui.child_ui(main, egui::Layout::top_down(egui::Align::Min));
+            egui::ScrollArea::vertical()
+                .id_source("workflow_main")
+                .auto_shrink([false, false])
+                .show(&mut main_ui, |ui| {
+                    page_frame().show(ui, |ui| self.main_column(ui, editable));
+                });
+            let mut side_ui = ui.child_ui(side, egui::Layout::top_down(egui::Align::Min));
+            let id = egui::Id::new("workflow_inspector_footer");
+            let (body, footer) = theme::inspector_split(&side_ui, id);
+            let mut body_ui = side_ui.child_ui(body, egui::Layout::top_down(egui::Align::Min));
+            egui::ScrollArea::vertical()
+                .id_source("workflow_inspector")
+                .auto_shrink([false, false])
+                .show(&mut body_ui, |ui| {
+                    egui::Frame::none()
+                        .inner_margin(egui::Margin::symmetric(20.0, 24.0))
+                        .show(ui, |ui| self.side_body(ui, editable));
+                });
+            let mut footer_ui = side_ui.child_ui(footer, egui::Layout::top_down(egui::Align::Min));
+            let used = egui::Frame::none()
+                .inner_margin(20.0)
+                .show(&mut footer_ui, |ui| self.side_footer(ui, editable))
+                .response
+                .rect
+                .height();
+            theme::record_footer(&side_ui, id, used);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_source("workflow_narrow")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    page_frame().show(ui, |ui| {
+                        self.main_column(ui, editable);
+                        ui.add_space(16.0);
+                        theme::well().inner_margin(18.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            self.side_body(ui, editable);
+                            ui.add_space(12.0);
+                            self.side_footer(ui, editable);
                         });
-                }
-            });
-    }
-    fn scrolling_workspace(&mut self, ui: &mut Ui, editable: bool, height: f32) {
-        egui::ScrollArea::vertical()
-            .id_source("workflow_form")
-            .max_height(height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.workspace(ui, editable));
-    }
-
-    fn workspace(&mut self, ui: &mut Ui, editable: bool) {
-        egui::Frame::none()
-            .inner_margin(egui::Margin {
-                left: 40.0,
-                right: 28.0,
-                top: 32.0,
-                bottom: 32.0,
-            })
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                theme::page_header(ui, None, self.studio.title(), self.studio.blurb());
-                ui.add_enabled_ui(editable, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for studio in [
-                            Studio::Pdf,
-                            Studio::Subtitles,
-                            Studio::Documents,
-                            Studio::Downloads,
-                        ] {
-                            if theme::chip(
-                                ui,
-                                studio.title(),
-                                self.studio == studio,
-                                Some(studio.color()),
-                            )
-                            .clicked()
-                                && self.studio != studio
-                            {
-                                self.open(studio.default_kind(), Vec::new());
-                            }
-                        }
-                    });
-                    ui.add_space(14.0);
-                    let specs = tools();
-                    let studio = self.studio;
-                    theme::section(ui, "Tool", None, |ui| {
-                        let current = specs.iter().find(|tool| tool.kind == self.kind);
-                        ui.horizontal(|ui| {
-                            theme::icon_tile(ui, studio.icon(), studio.color(), 34.0);
-                            egui::ComboBox::from_id_source("workflow_operation")
-                                .width(ui.available_width() - 4.0)
-                                .selected_text(
-                                    RichText::new(
-                                        current
-                                            .map(|tool| tool.title.as_str())
-                                            .unwrap_or("Choose a tool"),
-                                    )
-                                    .font(theme::semibold(14.0)),
-                                )
-                                .show_ui(ui, |ui| {
-                                    for tool in specs
-                                        .iter()
-                                        .filter(|tool| studio_for(tool.kind) == self.studio)
-                                    {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.kind,
-                                                tool.kind,
-                                                &tool.title,
-                                            )
-                                            .clicked()
-                                        {
-                                            self.form.reset_for(self.kind);
-                                            ui.memory_mut(|memory| memory.close_popup());
-                                        }
-                                    }
-                                });
-                        });
-                        if let Some(tool) = specs.iter().find(|tool| tool.kind == self.kind) {
-                            theme::hint(ui, &tool.description);
-                        }
-                    });
-                    if self.kind == WorkflowKind::Download {
-                        theme::section(ui, "Link", None, |ui| self.link_ui(ui));
-                    } else {
-                        theme::section(ui, "Files", None, |ui| self.files_ui(ui));
-                    }
-                    self.inspector(ui);
-                    theme::section(ui, "Output", None, |ui| {
-                        output_picker(ui, &mut self.output_dir)
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let label = if self.pending.is_empty() {
-                            "Run".to_string()
-                        } else {
-                            format!("Run queue ({})", self.pending.len())
-                        };
-                        if ui
-                            .add(theme::primary_button(label).min_size(egui::vec2(140.0, 40.0)))
-                            .clicked()
-                        {
-                            self.start(ui.ctx().clone());
-                        }
-                        if ui
-                            .add(
-                                theme::secondary_button("Add to queue")
-                                    .min_size(egui::vec2(0.0, 40.0)),
-                            )
-                            .clicked()
-                        {
-                            match self.requests() {
-                                Ok(requests) => {
-                                    let count = requests.len();
-                                    self.pending.extend(requests);
-                                    self.notice =
-                                        Some(format!("{} added to queue", task_count(count)));
-                                }
-                                Err(e) => self.notice = Some(e.to_string()),
-                            }
-                        }
                     });
                 });
-                if !editable && !self.is_running() {
-                    ui.label(
-                        RichText::new("Another task is running")
-                            .size(12.0)
-                            .color(theme::muted()),
-                    );
-                }
-                if let Some(notice) = &self.notice {
-                    ui.add_space(8.0);
-                    ui.add(
-                        egui::Label::new(RichText::new(notice).size(12.0).color(theme::muted()))
-                            .wrap(true),
-                    );
-                }
-                ui.add_space(14.0);
-                ui.collapsing(
-                    RichText::new("Tool availability")
-                        .font(theme::semibold(13.0))
-                        .color(theme::text_2()),
-                    |ui| {
-                        for dependency in file_workflows::dependencies() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {}",
-                                    dependency.name,
-                                    if dependency.available {
-                                        "Ready"
-                                    } else {
-                                        "Not installed"
-                                    }
-                                ))
-                                .size(12.0)
-                                .color(theme::muted()),
-                            )
-                            .on_hover_text(
-                                dependency
-                                    .path
-                                    .map(|p| theme::display_path(&p))
-                                    .unwrap_or_default(),
-                            );
+        }
+        std::mem::take(&mut self.back)
+    }
+
+    /// Breadcrumb, studios, the studio's tools, then its files or link.
+    fn main_column(&mut self, ui: &mut Ui, editable: bool) {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        if theme::page_header(ui, Some("Tools"), self.studio.title(), self.studio.blurb()) {
+            self.back = true;
+        }
+        ui.add_enabled_ui(editable, |ui| {
+            // Studios as a segmented strip, tools as chips: every choice is
+            // visible instead of hiding behind a dropdown.
+            let studios = [
+                Studio::Pdf,
+                Studio::Subtitles,
+                Studio::Documents,
+                Studio::Downloads,
+            ];
+            let index = studios.iter().position(|s| *s == self.studio).unwrap_or(0);
+            let labels = studios.map(Studio::title);
+            if let Some(picked) = theme::segmented(ui, index, &labels) {
+                self.open(studios[picked].default_kind(), Vec::new());
+            }
+            ui.add_space(14.0);
+            let specs = tools();
+            let in_studio: Vec<_> = specs
+                .iter()
+                .filter(|tool| studio_for(tool.kind) == self.studio)
+                .collect();
+            if in_studio.len() > 1 {
+                theme::overline(ui, "Tool");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 8.0);
+                    for tool in &in_studio {
+                        if theme::chip(ui, &tool.title, self.kind == tool.kind, None)
+                            .on_hover_text(&tool.description)
+                            .clicked()
+                            && self.kind != tool.kind
+                        {
+                            self.kind = tool.kind;
+                            self.form.reset_for(self.kind);
                         }
-                    },
+                    }
+                });
+            }
+            if let Some(tool) = specs.iter().find(|tool| tool.kind == self.kind) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    theme::icon_tile(ui, self.studio.icon(), self.studio.color(), 30.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            RichText::new(&tool.title)
+                                .font(theme::semibold(14.0))
+                                .color(theme::text()),
+                        );
+                        ui.label(
+                            RichText::new(&tool.description)
+                                .size(12.5)
+                                .color(theme::muted()),
+                        );
+                    });
+                });
+            }
+            ui.add_space(10.0);
+            if self.kind == WorkflowKind::Download {
+                theme::overline(ui, "Link");
+                self.link_ui(ui);
+            } else {
+                ui.horizontal(|ui| {
+                    theme::overline(ui, "Files");
+                    if !self.inputs.is_empty() {
+                        ui.label(
+                            RichText::new(self.inputs.len().to_string())
+                                .font(theme::semibold(11.0))
+                                .color(theme::faint()),
+                        );
+                    }
+                });
+                self.files_ui(ui);
+            }
+        });
+        if let Some(notice) = &self.notice {
+            ui.add_space(4.0);
+            theme::hint(ui, notice);
+        }
+    }
+
+    /// Options for the chosen tool, destination and recent activity.
+    fn side_body(&mut self, ui: &mut Ui, editable: bool) {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.add_enabled_ui(editable, |ui| {
+            self.inspector(ui);
+            theme::inspector_heading(ui, "Save to");
+            output_picker(ui, &mut self.output_dir);
+        });
+        ui.add_space(8.0);
+        theme::divider(ui);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            theme::inspector_heading(ui, "Activity");
+            if !self.pending.is_empty() {
+                theme::badge(
+                    ui,
+                    &format!("{} ready", task_count(self.pending.len())),
+                    theme::Tone::Accent,
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(theme::small_button("Clear")).clicked() {
+                        self.pending.clear();
+                    }
+                });
+            }
+        });
+        self.queue_results(ui);
+    }
+
+    /// Run, queue for later, or cancel what is running.
+    fn side_footer(&mut self, ui: &mut Ui, editable: bool) {
+        if self.is_running() {
+            let cancelling = self.cancel.as_ref().is_some_and(CancelToken::is_cancelled);
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(13.0).color(theme::accent()));
+                ui.label(
+                    RichText::new("Working…")
+                        .font(theme::semibold(13.0))
+                        .color(theme::text()),
                 );
             });
+            ui.add_space(6.0);
+            if ui
+                .add_enabled(
+                    !cancelling,
+                    theme::secondary_button(if cancelling {
+                        "Cancelling…"
+                    } else {
+                        "Cancel"
+                    })
+                    .min_size(egui::vec2(ui.available_width(), 36.0)),
+                )
+                .clicked()
+            {
+                if let Some(cancel) = &self.cancel {
+                    cancel.cancel();
+                }
+            }
+            return;
+        }
+        let label = if self.pending.is_empty() {
+            "Run".to_string()
+        } else {
+            format!("Run queue ({})", self.pending.len())
+        };
+        ui.add_enabled_ui(editable, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let queue_width = 118.0;
+                let run_width = ui.available_width() - queue_width - 8.0;
+                if ui
+                    .add(theme::primary_button(label).min_size(egui::vec2(run_width, 40.0)))
+                    .clicked()
+                {
+                    self.start(ui.ctx().clone());
+                }
+                if ui
+                    .add(
+                        theme::secondary_button("Add to queue")
+                            .min_size(egui::vec2(queue_width, 40.0)),
+                    )
+                    .on_hover_text("Save this task and set up another before running them all")
+                    .clicked()
+                {
+                    match self.requests() {
+                        Ok(requests) => {
+                            let count = requests.len();
+                            self.pending.extend(requests);
+                            self.notice = Some(format!("{} added to queue", task_count(count)));
+                        }
+                        Err(e) => self.notice = Some(e.to_string()),
+                    }
+                }
+            });
+        });
+        if !editable {
+            ui.add_space(4.0);
+            theme::hint(ui, "Another task is running. Run this when it finishes.");
+        }
     }
+
     fn files_ui(&mut self, ui: &mut Ui) {
         if self.inputs.is_empty() {
             let hovered = ui.ctx().input(|input| !input.raw.hovered_files.is_empty());
@@ -866,7 +895,7 @@ impl WorkflowTab {
     fn inspector(&mut self, ui: &mut Ui) {
         use WorkflowKind::*;
         let kind = self.kind;
-        theme::section(ui, "Options", None, |ui| {
+        options_group(ui, |ui| {
             match kind {
                 PdfMerge | ImagesToPdf => {
                     ui.label(
@@ -1246,71 +1275,9 @@ impl WorkflowTab {
             ctx.request_repaint();
         }));
     }
-    fn queue_ui(&mut self, ui: &mut Ui, height: f32) {
-        egui::Frame::none()
-            .fill(theme::sunken())
-            .stroke(egui::Stroke::new(1.0_f32, theme::line()))
-            .rounding(theme::RADIUS_LG)
-            .inner_margin(18.0)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_height((height - 36.0).max(120.0));
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Queue")
-                            .font(theme::semibold(15.0))
-                            .color(theme::text()),
-                    );
-                    if !self.pending.is_empty() {
-                        theme::badge(
-                            ui,
-                            &format!("{} ready", task_count(self.pending.len())),
-                            theme::Tone::Accent,
-                        );
-                    }
-                });
-                if !self.pending.is_empty()
-                    && ui.add(theme::small_button("Clear pending")).clicked()
-                {
-                    self.pending.clear();
-                }
-                if self.is_running() {
-                    let cancelling = self.cancel.as_ref().is_some_and(CancelToken::is_cancelled);
-                    if ui
-                        .add_enabled(
-                            !cancelling,
-                            theme::danger_button(if cancelling {
-                                "Cancelling…"
-                            } else {
-                                "Cancel"
-                            })
-                            .min_size(egui::vec2(ui.available_width(), 32.0)),
-                        )
-                        .clicked()
-                    {
-                        if let Some(cancel) = &self.cancel {
-                            cancel.cancel();
-                        }
-                    }
-                }
-                let remaining = ui.available_height().max(60.0);
-                egui::ScrollArea::vertical()
-                    .id_source("workflow_queue_results")
-                    .max_height(remaining)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.queue_results(ui));
-            });
-    }
     fn queue_results(&mut self, ui: &mut Ui) {
         if self.queue.is_empty() {
-            ui.add_space(140.0);
-            theme::empty_state(
-                ui,
-                Icon::Queue,
-                "Nothing running yet",
-                "Tasks you run appear here.",
-            );
+            theme::hint(ui, "Results of tasks you run appear here.");
         }
         let mut error = None;
         for (index, job) in self.queue.iter_mut().enumerate() {
@@ -1554,6 +1521,26 @@ fn button(label: &str, primary: bool) -> egui::Button<'static> {
         theme::secondary_button(label)
     }
 }
+/// Margins of a studio page inside the content panel.
+fn page_frame() -> egui::Frame {
+    egui::Frame::none().inner_margin(egui::Margin {
+        left: 32.0,
+        right: 28.0,
+        top: 28.0,
+        bottom: 28.0,
+    })
+}
+
+/// The tool's options as the inspector's first group.
+fn options_group<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    theme::inspector_heading(ui, "Options");
+    let inner = add(ui);
+    ui.add_space(8.0);
+    theme::divider(ui);
+    ui.add_space(8.0);
+    inner
+}
+
 fn output_picker(ui: &mut Ui, output: &mut String) {
     ui.horizontal(|ui| {
         theme::icon(ui, Icon::Folder, 17.0, theme::muted());

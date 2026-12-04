@@ -1,6 +1,7 @@
 pub mod agent_app;
 pub mod app;
 pub mod capture;
+pub mod editor;
 pub mod os;
 pub mod palette;
 pub mod preview;

@@ -65,9 +65,9 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
 
 pub const LIGHT: Palette = Palette {
     dark: false,
-    bg: rgb(245, 245, 247),
+    bg: rgb(240, 240, 243),
     surface: rgb(255, 255, 255),
-    sunken: rgb(249, 249, 251),
+    sunken: rgb(248, 248, 250),
     hover: rgb(238, 238, 242),
     line: rgb(230, 230, 235),
     line_strong: rgb(212, 212, 220),
@@ -103,11 +103,11 @@ pub const LIGHT: Palette = Palette {
 
 pub const DARK: Palette = Palette {
     dark: true,
-    bg: rgb(18, 18, 21),
-    surface: rgb(26, 26, 30),
-    sunken: rgb(21, 21, 24),
-    hover: rgb(38, 38, 44),
-    line: rgb(44, 44, 51),
+    bg: rgb(13, 13, 16),
+    surface: rgb(24, 24, 28),
+    sunken: rgb(19, 19, 22),
+    hover: rgb(36, 36, 42),
+    line: rgb(42, 42, 49),
     line_strong: rgb(60, 60, 69),
     line_hover: rgb(82, 82, 94),
     text: rgb(236, 236, 241),
@@ -940,11 +940,13 @@ pub fn text_input(ui: &mut Ui, value: &mut String) -> Response {
 
 /// Full-width single-line input with placeholder text.
 pub fn wide_input(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
-    ui.add(
+    // `desired_width(INFINITY)` leaves the margins out of the width, so the
+    // field would stop short of the column's edge.
+    ui.add_sized(
+        vec2(ui.available_width(), 32.0),
         egui::TextEdit::singleline(value)
             .margin(vec2(10.0, 7.0))
-            .hint_text(RichText::new(hint).color(palette().faint))
-            .desired_width(f32::INFINITY),
+            .hint_text(RichText::new(hint).color(palette().faint)),
     )
 }
 
@@ -1200,11 +1202,187 @@ pub fn page_header(ui: &mut Ui, trail: Option<&str>, title: &str, description: &
         });
         ui.add_space(2.0);
     }
-    ui.label(RichText::new(title).font(bold(26.0)).color(palette().text));
-    ui.add_space(-4.0);
-    ui.label(RichText::new(description).size(14.0).color(palette().muted));
+    ui.label(RichText::new(title).font(bold(24.0)).color(palette().text));
+    ui.add_space(-5.0);
+    ui.label(RichText::new(description).size(13.5).color(palette().muted));
     ui.add_space(20.0);
     back
+}
+
+/// `page_header` with actions (buttons, a segmented control) aligned to the
+/// right of the title line. Returns whether the breadcrumb was clicked.
+pub fn page_header_with(
+    ui: &mut Ui,
+    trail: Option<&str>,
+    title: &str,
+    description: &str,
+    actions: impl FnOnce(&mut Ui),
+) -> bool {
+    let top = ui.cursor().top() + if trail.is_some() { 24.0 } else { 0.0 };
+    let (left, right) = (ui.max_rect().left(), ui.max_rect().right());
+    let back = page_header(ui, trail, title, description);
+    let row = Rect::from_min_max(pos2(left, top), pos2(right, top + 34.0));
+    let mut child = ui.child_ui(row, egui::Layout::right_to_left(egui::Align::Center));
+    child.spacing_mut().item_spacing.x = 8.0;
+    actions(&mut child);
+    back
+}
+
+// ── Shell ───────────────────────────────────────────────────────────────────
+
+/// Gap between the window edge, the sidebar and the content panel.
+pub const INSET: f32 = 8.0;
+/// Corner radius of the raised content panel.
+pub const PANEL_RADIUS: f32 = 12.0;
+/// Width of the inspector column on workspace pages.
+pub const INSPECTOR_WIDTH: f32 = 320.0;
+
+/// The raised content panel beside the sidebar, as in Linear and Arc: a
+/// rounded surface floating on the window background. `add` draws the page
+/// inside it, clipped to the panel.
+pub fn content_panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let rect = ui.available_rect_before_wrap();
+    let p = palette();
+    let painter = ui.painter().clone();
+    painter.add(
+        egui::epaint::Shadow {
+            extrusion: 6.0,
+            color: Color32::from_black_alpha(if p.dark { 40 } else { 7 }),
+        }
+        .tessellate(rect.translate(vec2(0.0, 1.0)), Rounding::same(PANEL_RADIUS)),
+    );
+    painter.rect_filled(rect, PANEL_RADIUS, p.surface);
+    let inner = ui
+        .allocate_ui_at_rect(rect, |ui| {
+            ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+            add(ui)
+        })
+        .inner;
+    painter.rect_stroke(rect, PANEL_RADIUS, Stroke::new(1.0_f32, p.line));
+    inner
+}
+
+/// Paint the recessed inspector column that sits flush with the content
+/// panel's right edge. Draw before the inspector's contents.
+pub fn paint_inspector(painter: &Painter, rect: Rect) {
+    let p = palette();
+    painter.rect_filled(
+        rect,
+        Rounding {
+            nw: 0.0,
+            sw: 0.0,
+            ne: PANEL_RADIUS - 1.0,
+            se: PANEL_RADIUS - 1.0,
+        },
+        p.sunken,
+    );
+    painter.line_segment(
+        [rect.left_top(), rect.left_bottom()],
+        Stroke::new(1.0_f32, p.line),
+    );
+}
+
+/// Split an inspector column into a scrolling body and a footer pinned to
+/// the bottom. The footer is sized from what it drew last frame; pass its
+/// drawn height to `record_footer` afterwards.
+pub fn inspector_split(ui: &Ui, id: egui::Id) -> (Rect, Rect) {
+    let rect = ui.max_rect();
+    let height = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(id))
+        .unwrap_or(96.0);
+    let footer = Rect::from_min_max(pos2(rect.left(), rect.bottom() - height), rect.max);
+    let body = Rect::from_min_max(rect.min, pos2(rect.right(), footer.top()));
+    ui.painter().line_segment(
+        [footer.left_top(), footer.right_top()],
+        Stroke::new(1.0_f32, palette().line),
+    );
+    (body, footer)
+}
+
+/// Remember the pinned footer's height for the next frame's split.
+pub fn record_footer(ui: &Ui, id: egui::Id, used: f32) {
+    let previous = ui.ctx().data(|data| data.get_temp::<f32>(id));
+    if previous.is_none_or(|height| (height - used).abs() > 0.5) {
+        ui.ctx().data_mut(|data| data.insert_temp(id, used));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Small heading for a group of inspector controls.
+pub fn inspector_heading(ui: &mut Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .font(semibold(12.5))
+            .color(palette().text),
+    );
+}
+
+/// Hairline divider spanning the available width.
+pub fn divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [rect.left_center(), rect.right_center()],
+        Stroke::new(1.0_f32, palette().line),
+    );
+}
+
+/// Selectable tile in a grid of choices, such as output formats. Disabled
+/// tiles stay legible but quiet (egui's own disabled fade would hide them).
+pub fn option_tile(
+    ui: &mut Ui,
+    size: Vec2,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, selected, label));
+    if ui.is_rect_visible(rect) {
+        let p = palette();
+        let hovered = response.hovered() && enabled;
+        let (fill, stroke, color) = if !enabled {
+            (p.sunken, Stroke::new(1.0_f32, p.line), p.faint)
+        } else if selected {
+            (p.accent_soft, Stroke::new(1.5_f32, p.accent), p.accent)
+        } else if hovered {
+            (p.surface, Stroke::new(1.0_f32, p.line_hover), p.text)
+        } else {
+            (p.surface, Stroke::new(1.0_f32, p.line), p.text_2)
+        };
+        let painter = ui.painter();
+        painter.rect(rect, RADIUS, fill, stroke);
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            semibold(12.5),
+            color,
+        );
+        focus_ring(ui, response.has_focus(), rect, RADIUS);
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Vertical gradient filling `rect`, for soft hero backgrounds.
+pub fn paint_vertical_gradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    painter.add(Shape::mesh(mesh));
 }
 
 /// Tinted pill label.
