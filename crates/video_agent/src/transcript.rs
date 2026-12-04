@@ -140,7 +140,26 @@ pub struct EngineIdentity {
     pub model_id: String,
     pub model_sha256: String,
     pub language: String,
+    /// How word times were measured, e.g. `dtw:base.en` for whisper.cpp's
+    /// DTW token alignment. Absent for engines that report no method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_timing: Option<String>,
 }
+
+/// Where word times come from in `whisper-cli -ojf` output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenTiming {
+    /// Decoder token offsets. They can stretch a sentence across the silence
+    /// or music that follows it, so they are not used for cutting.
+    Offsets,
+    /// `t_dtw` token times from `--dtw` cross-attention alignment. A word
+    /// starts at its first token and ends where the next word starts, or
+    /// `MAX_DTW_WORD_MS` later, whichever is first.
+    Dtw,
+}
+
+/// Longest a DTW-timed word may last when no next word bounds it sooner.
+pub const MAX_DTW_WORD_MS: u64 = 1500;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -558,6 +577,7 @@ impl WhisperCli {
                 model_id: model.id.into(),
                 model_sha256: model.sha256.into(),
                 language,
+                word_timing: Some(format!("dtw:{}", model.id)),
             },
             executable,
             model,
@@ -601,6 +621,9 @@ impl SpeechEngine for WhisperCli {
                 .arg(&wav)
                 .args(["-l", &self.identity.language])
                 .args(["-t", &self.threads.to_string()])
+                // DTW token alignment needs flash attention off. The model ids
+                // in `MODELS` are whisper.cpp's alignment-head preset names.
+                .args(["-nfa", "--dtw", self.model.id])
                 .args(["-ojf", "-np", "-of"])
                 .arg(&output_base),
             cancel,
@@ -614,7 +637,7 @@ impl SpeechEngine for WhisperCli {
         }
         let mut bytes = Vec::new();
         File::open(&json)?.read_to_end(&mut bytes)?;
-        let mut raw = parse_whisper_json(&bytes, asset.duration_ms)?;
+        let mut raw = parse_whisper_json(&bytes, asset.duration_ms, TokenTiming::Dtw)?;
         if self.identity.language != "auto" {
             raw.language = self.identity.language.clone();
         }
@@ -656,8 +679,14 @@ fn truncate_bytes(text: &str, limit: usize) -> String {
 
 /// Parses `whisper-cli -ojf` JSON into word units (or segment units when the
 /// engine reported no token timestamps), clamped to the source duration and
-/// normalized to be monotonic. It never invents text or timing.
-pub fn parse_whisper_json(bytes: &[u8], source_duration_ms: u64) -> Result<RawTranscript> {
+/// normalized to be monotonic. It never invents text. With
+/// `TokenTiming::Dtw` every spoken token must carry a `t_dtw` time, or the
+/// output is refused rather than silently timed from decoder offsets.
+pub fn parse_whisper_json(
+    bytes: &[u8],
+    source_duration_ms: u64,
+    timing: TokenTiming,
+) -> Result<RawTranscript> {
     let value: Value =
         serde_json::from_slice(bytes).map_err(|_| invalid("whisper-cli produced invalid JSON"))?;
     let segments_in = value["transcription"]
@@ -678,6 +707,25 @@ pub fn parse_whisper_json(bytes: &[u8], source_duration_ms: u64) -> Result<RawTr
             })
         })
     });
+    let dtw = timing == TokenTiming::Dtw;
+    if dtw {
+        let content_tokens = segments_in
+            .iter()
+            .flat_map(|segment| segment["tokens"].as_array().into_iter().flatten())
+            .filter(|t| {
+                let text = t["text"].as_str().unwrap_or("");
+                !is_special_token(text) && !clean(text).trim().is_empty()
+            });
+        let mut timed = content_tokens
+            .map(|token| token["t_dtw"].as_i64().is_some_and(|cs| cs >= 0))
+            .collect::<Vec<_>>();
+        timed.push(word_level);
+        if timed.contains(&false) {
+            return Err(invalid(
+                "whisper-cli reported no DTW word timing; install a whisper.cpp build that supports --dtw (validated with 1.9.6)",
+            ));
+        }
+    }
     let mut words: Vec<TranscriptWord> = Vec::new();
     let mut segments: Vec<TranscriptSegment> = Vec::new();
     let mut last_start = 0u64;
@@ -705,9 +753,19 @@ pub fn parse_whisper_json(bytes: &[u8], source_duration_ms: u64) -> Result<RawTr
                 if token_text.trim().is_empty() {
                     continue;
                 }
-                let from =
-                    offset_ms(&token["offsets"]["from"], source_duration_ms).unwrap_or(seg_from);
-                let to = offset_ms(&token["offsets"]["to"], source_duration_ms).unwrap_or(from);
+                let from = if dtw {
+                    // Centiseconds; checked above to be present and non-negative.
+                    token["t_dtw"].as_i64().map_or(seg_from, |cs| {
+                        (cs.max(0) as u64 * 10).min(source_duration_ms)
+                    })
+                } else {
+                    offset_ms(&token["offsets"]["from"], source_duration_ms).unwrap_or(seg_from)
+                };
+                let to = if dtw {
+                    from // replaced below, once the next word's start is known
+                } else {
+                    offset_ms(&token["offsets"]["to"], source_duration_ms).unwrap_or(from)
+                };
                 let confidence = token["p"]
                     .as_f64()
                     .filter(|p| p.is_finite())
@@ -786,6 +844,19 @@ pub fn parse_whisper_json(bytes: &[u8], source_duration_ms: u64) -> Result<RawTr
             return Err(invalid("Transcript exceeds its word limit"));
         }
     }
+    if dtw && word_level {
+        for i in 0..words.len() {
+            let start = words[i].start_ms;
+            let bound = words
+                .get(i + 1)
+                .map_or(source_duration_ms, |next| next.start_ms);
+            words[i].end_ms = bound.min(start + MAX_DTW_WORD_MS).max(start);
+        }
+        for segment in &mut segments {
+            segment.start_ms = words[segment.first_word as usize].start_ms;
+            segment.end_ms = words[segment.end_word as usize - 1].end_ms;
+        }
+    }
     Ok(RawTranscript {
         language,
         granularity: if word_level {
@@ -855,6 +926,10 @@ pub fn validate_transcript(t: &Transcript) -> Result<()> {
         || !engine_label_ok(&t.engine.backend, 64)
         || !engine_label_ok(&t.engine.model_id, 64)
         || !engine_label_ok(&t.engine.language, 8)
+        || t.engine
+            .word_timing
+            .as_deref()
+            .is_some_and(|v| !engine_label_ok(v, 64))
         || t.engine
             .version
             .as_deref()
@@ -1095,6 +1170,7 @@ impl SimulatedSpeech {
                 model_id: "simulated".into(),
                 model_sha256: "0".repeat(64),
                 language: "en".into(),
+                word_timing: None,
             },
             scripts,
             calls: Default::default(),
@@ -1249,7 +1325,7 @@ mod tests {
 
     #[test]
     fn whisper_tokens_merge_into_words_with_clamped_monotonic_times() {
-        let raw = parse_whisper_json(&whisper_json(), 3000).unwrap();
+        let raw = parse_whisper_json(&whisper_json(), 3000, TokenTiming::Offsets).unwrap();
         assert_eq!(raw.granularity, TimestampGranularity::Word);
         assert_eq!(raw.language, "en");
         let texts: Vec<_> = raw.words.iter().map(|w| w.text.as_str()).collect();
@@ -1274,18 +1350,91 @@ mod tests {
     }
 
     #[test]
+    fn dtw_word_times_end_at_the_next_word_not_at_trailing_silence() {
+        // Decoder offsets stretch this sentence to 25.56 s; DTW places it at 15.1–17.4 s.
+        let json = serde_json::json!({"result": {"language": "en"}, "transcription": [
+            {"offsets": {"from": 15080, "to": 25560}, "text": " Now he climbs out.",
+             "tokens": [
+                {"text": "[_BEG_]", "offsets": {"from": 15080, "to": 15080}, "t_dtw": -1},
+                {"text": " Now", "offsets": {"from": 15080, "to": 15900}, "t_dtw": 1512},
+                {"text": " he", "offsets": {"from": 15900, "to": 16450}, "t_dtw": 1534},
+                {"text": " climbs", "offsets": {"from": 16450, "to": 20150}, "t_dtw": 1618},
+                {"text": " out", "offsets": {"from": 20800, "to": 24600}, "t_dtw": 1656},
+                {"text": ".", "offsets": {"from": 24870, "to": 25560}, "t_dtw": 1920}
+             ]},
+            {"offsets": {"from": 25560, "to": 27840}, "text": " He looks up.",
+             "tokens": [
+                {"text": " He", "offsets": {"from": 25560, "to": 25680}, "t_dtw": 2556},
+                {"text": " looks", "offsets": {"from": 25680, "to": 26720}, "t_dtw": 2590},
+                {"text": " up.", "offsets": {"from": 26720, "to": 27840}, "t_dtw": 2620}
+             ]}
+        ]});
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let raw = parse_whisper_json(&bytes, 27_000, TokenTiming::Dtw).unwrap();
+        let times: Vec<_> = raw.words.iter().map(|w| (w.start_ms, w.end_ms)).collect();
+        assert_eq!(
+            times,
+            [
+                (15120, 15340),
+                (15340, 16180),
+                (16180, 16560),
+                (16560, 16560 + MAX_DTW_WORD_MS),
+                (25560, 25900),
+                (25900, 26200),
+                (26200, 27000)
+            ]
+        );
+        assert_eq!(raw.words[3].text, "out.");
+        assert_eq!(
+            (raw.segments[0].start_ms, raw.segments[0].end_ms),
+            (15120, 18060)
+        );
+        assert_eq!(
+            (raw.segments[1].start_ms, raw.segments[1].end_ms),
+            (25560, 27000)
+        );
+        let offsets = parse_whisper_json(&bytes, 27_000, TokenTiming::Offsets).unwrap();
+        assert_eq!(offsets.words[3].end_ms, 25560, "offsets keep the stretch");
+        let mut engine = engine();
+        engine.word_timing = Some("dtw:base.en".into());
+        Transcript::from_raw(&asset(27_000), &engine, raw).unwrap();
+        // A build without --dtw support must not be silently timed from offsets.
+        let untimed = serde_json::to_vec(&serde_json::json!({"transcription": [
+            {"offsets": {"from": 0, "to": 900}, "text": " Hi.",
+             "tokens": [{"text": " Hi.", "offsets": {"from": 0, "to": 900}}]}
+        ]}))
+        .unwrap();
+        assert!(parse_whisper_json(&untimed, 1000, TokenTiming::Dtw).is_err());
+        let segments_only = serde_json::to_vec(&serde_json::json!({"transcription": [
+            {"offsets": {"from": 0, "to": 900}, "text": " Hi."}
+        ]}))
+        .unwrap();
+        assert!(parse_whisper_json(&segments_only, 1000, TokenTiming::Dtw).is_err());
+    }
+
+    #[test]
     fn missing_token_timestamps_fall_back_to_segment_units() {
         let json = serde_json::json!({"result": {"language": "en"}, "transcription": [
             {"offsets": {"from": 0, "to": 1000}, "text": " One two."},
             {"offsets": {"from": 1000, "to": 2000}, "text": " Three."}
         ]});
-        let raw = parse_whisper_json(&serde_json::to_vec(&json).unwrap(), 5000).unwrap();
+        let raw = parse_whisper_json(
+            &serde_json::to_vec(&json).unwrap(),
+            5000,
+            TokenTiming::Offsets,
+        )
+        .unwrap();
         assert_eq!(raw.granularity, TimestampGranularity::Segment);
         assert_eq!(raw.words.len(), 2);
         assert_eq!(raw.words[0].text, "One two.");
         Transcript::from_raw(&asset(5000), &engine(), raw).unwrap();
-        assert!(parse_whisper_json(b"not json", 1).is_err());
-        assert!(parse_whisper_json(br#"{"transcription":[{"text":"x"}]}"#, 1).is_err());
+        assert!(parse_whisper_json(b"not json", 1, TokenTiming::Offsets).is_err());
+        assert!(parse_whisper_json(
+            br#"{"transcription":[{"text":"x"}]}"#,
+            1,
+            TokenTiming::Offsets
+        )
+        .is_err());
     }
 
     #[test]
@@ -1295,7 +1444,12 @@ mod tests {
              "tokens": [{"text": "こん", "offsets": {"from": 0, "to": 400}},
                         {"text": "にちは", "offsets": {"from": 400, "to": 1000}}]}
         ]});
-        let raw = parse_whisper_json(&serde_json::to_vec(&json).unwrap(), 1000).unwrap();
+        let raw = parse_whisper_json(
+            &serde_json::to_vec(&json).unwrap(),
+            1000,
+            TokenTiming::Offsets,
+        )
+        .unwrap();
         assert_eq!(raw.words.len(), 2);
     }
 

@@ -1404,6 +1404,39 @@ fn real_whisper_transcribes_synthesized_speech_with_word_timestamps() {
         .find(|w| w.text.to_lowercase().starts_with("fox"))
         .unwrap();
     assert!(fox.start_ms < 4000, "fox is spoken early: {fox:?}");
+    // DTW timing: every word starts while the speech is still playing, and a
+    // word before a pause ends a bounded time after it starts instead of
+    // stretching into the trailing silence as decoder offsets do.
+    assert!(transcript
+        .engine
+        .word_timing
+        .as_deref()
+        .is_some_and(|t| t.starts_with("dtw:")));
+    let spoken_ms = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&speech)
+        .output()
+        .map(|out| {
+            (String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<f64>()
+                .unwrap()
+                * 1000.0) as u64
+        })
+        .unwrap();
+    let last = transcript.words.last().unwrap();
+    assert!(
+        last.start_ms < spoken_ms
+            && last.end_ms <= last.start_ms + video_agent::transcript::MAX_DTW_WORD_MS,
+        "last word {last:?} is not inside the {spoken_ms} ms of speech"
+    );
     eprintln!(
         "{} words; engine {:?}; first: {:?}",
         transcript.words.len(),
