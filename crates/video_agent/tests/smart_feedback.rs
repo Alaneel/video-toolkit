@@ -202,6 +202,7 @@ fn oversized_revision_metadata(request: &ReviewRequest) -> ReviewDecision {
             .collect(),
         summary: decision.summary.clone(),
         audio_policy: request.plan.audio_policy,
+        output: Default::default(),
     };
     assert!(serde_json::to_vec_pretty(&candidate).unwrap().len() + 1 > 65_536);
     decision

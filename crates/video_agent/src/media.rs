@@ -324,12 +324,25 @@ pub(crate) fn shard(
     asset: &Asset,
     clip: &Clip,
     audio: AudioPolicy,
+    spec: &crate::render::OutputSpec,
     output: &Path,
     cancel: &CancelToken,
     timeout: Duration,
 ) -> Result<()> {
     let duration = seconds(clip.end_ms - clip.start_ms);
+    // Caption files and the font sit next to the output, and FFmpeg runs
+    // there, so the filter names only fixed relative entries.
+    let workdir = output
+        .parent()
+        .ok_or_else(|| AgentError::Invalid("Shard output has no folder".into()))?;
+    let captions =
+        crate::render::caption_file(workdir, spec, &clip.source_id, clip.start_ms, clip.end_ms)?;
+    let filter = crate::render::video_filter(spec.frame, spec.fit, captions.as_deref());
+    // FFmpeg runs in `workdir`, so every path it is given must be absolute.
+    let input = std::path::absolute(&asset.path)?;
+    let target = std::path::absolute(output)?;
     let mut command = Command::new("ffmpeg");
+    command.current_dir(workdir);
     command
         .args([
             "-hide_banner",
@@ -347,12 +360,16 @@ pub(crate) fn shard(
             "mov,matroska,webm,avi,mpeg,mpegts,asf,flv,ogg",
         ])
         .arg("-i")
-        .arg(&asset.path);
+        .arg(&input);
     if audio == AudioPolicy::PreserveWithSilence && !asset.has_audio {
         command.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
     }
-    command.args(["-map", "0:v:0", "-vf", "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30", "-t"])
-        .arg(&duration).args(common::VideoFormat::MP4.encoding_options());
+    command
+        .args(["-map", "0:v:0", "-vf"])
+        .arg(&filter)
+        .arg("-t")
+        .arg(&duration)
+        .args(common::VideoFormat::MP4.encoding_options());
     match audio {
         AudioPolicy::Mute => {
             command.arg("-an");
@@ -379,7 +396,7 @@ pub(crate) fn shard(
             "-f",
             common::VideoFormat::MP4.muxer(),
         ])
-        .arg(output);
+        .arg(&target);
     run(&mut command, cancel, timeout)?;
     Ok(())
 }
@@ -484,6 +501,21 @@ pub fn verify_output(
         timeout.saturating_sub(started.elapsed()),
     )?;
     Ok(info)
+}
+
+/// Play a rendered file from its start. Rendered previews begin on a
+/// keyframe, so unlike seeking in a source this is frame-accurate.
+pub(crate) fn play(path: &Path) -> Result<Child> {
+    Command::new("ffplay")
+        .args(["-autoexit", "-loglevel", "error"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            AgentError::Invalid(format!("Cannot start preview player; install ffplay: {e}"))
+        })
 }
 
 pub(crate) fn preview(asset: &Asset, clip: &Clip) -> Result<Child> {

@@ -236,6 +236,7 @@ fn manual_human_edit_approval_export_and_idempotent_reopen() {
             clips: vec![],
             summary: "different".into(),
             audio_policy: AudioPolicy::Mute,
+            output: Default::default(),
         },
     )
     .unwrap();
@@ -1214,5 +1215,82 @@ fn low_fps_and_nonzero_start_samples_use_actual_decoded_pts_and_deduplicate() {
             .map(|sample| sample.time_ms)
             .collect::<Vec<_>>(),
         expected
+    );
+}
+
+#[test]
+#[ignore = "requires real FFmpeg/ffprobe with libass; no real model is invoked"]
+fn vertical_blurred_captioned_export_matches_its_preview_render() {
+    use video_agent::render::{parse_captions, CaptionTrack, Fit, Frame, OutputSpec};
+    let cancel = CancelToken::default();
+    let root = tempfile::tempdir().unwrap();
+    let input = source(root.path(), "input.mp4", true);
+    let workspace = task(root.path(), std::slice::from_ref(&input));
+    workspace.sample(&cancel).unwrap();
+    let mut plan = workspace.manual_draft().unwrap().plan.unwrap();
+    let source_id = plan.clips[0].source_id.clone();
+
+    // Captions for a source the task does not have are refused.
+    let lines = parse_captions("1\n00:00:00,000 --> 00:00:04,000\nHELLO {CAPTIONS}\n").unwrap();
+    let mut wrong = plan.clone();
+    wrong.output.captions = vec![CaptionTrack {
+        source_id: "nope".into(),
+        label: "talk.srt".into(),
+        lines: lines.clone(),
+    }];
+    assert!(workspace.save_plan(wrong).is_err());
+
+    plan.output = OutputSpec {
+        frame: Frame::Vertical,
+        fit: Fit::Blur,
+        captions: vec![CaptionTrack {
+            source_id: source_id.clone(),
+            label: "talk.srt".into(),
+            lines,
+        }],
+    };
+    let saved = workspace.save_plan(plan).unwrap();
+    assert!(
+        saved.approval.is_none(),
+        "changing the output needs approval again"
+    );
+    let saved_plan = saved.plan.unwrap();
+
+    // The clip preview is a render through the export pipeline.
+    let clip = saved_plan.clips[0].clone();
+    let preview = workspace.render_clip_preview(&clip, &cancel).unwrap();
+    let info = video_agent::media::probe(&preview, &cancel, Duration::from_secs(30)).unwrap();
+    assert_eq!((info.width, info.height), (1080, 1920));
+    let preview_sha = video_agent::media::hash_file(&preview).unwrap();
+    // A second request reuses the verified render.
+    assert_eq!(
+        workspace.render_clip_preview(&clip, &cancel).unwrap(),
+        preview
+    );
+
+    approve(&workspace);
+    let completed = workspace.export(&cancel).unwrap();
+    assert_eq!(completed.status, TaskStatus::Completed);
+    let exported = completed.export.unwrap();
+    let info = video_agent::media::probe(&exported.path, &cancel, Duration::from_secs(30)).unwrap();
+    assert_eq!((info.width, info.height), (1080, 1920));
+    assert!(info.has_audio);
+    assert!(
+        completed
+            .shards
+            .iter()
+            .any(|shard| shard.sha256 == preview_sha),
+        "the reviewed preview is byte-identical to the exported clip"
+    );
+
+    // The captions really are in the picture: without them the same clip
+    // renders differently.
+    let mut plain = workspace.load().unwrap().plan.unwrap();
+    plain.output.captions.clear();
+    workspace.save_plan(plain).unwrap();
+    let uncaptioned = workspace.render_clip_preview(&clip, &cancel).unwrap();
+    assert_ne!(
+        video_agent::media::hash_file(&uncaptioned).unwrap(),
+        preview_sha
     );
 }

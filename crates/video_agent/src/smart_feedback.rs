@@ -695,6 +695,7 @@ pub fn run(
                                     .collect(),
                                 summary: decision.summary,
                                 audio_policy: job.candidate.audio_policy,
+                                output: job.candidate.output.clone(),
                             };
                             if let Err(error) = validate_plan(task, &candidate, true)
                                 .and_then(|_| feedback::validate_candidate(task, &candidate))

@@ -220,7 +220,7 @@ Local footage → Timestamped frames → Draft clip plan → Human review → Ve
 - **Observe what is there.** The storyboard records actual decoded timestamps and image identities. Only consented JPEG samples and bounded task metadata go to OpenAI; source video, audio and local paths stay local.
 - **Keep the model's authority small.** Planning can request an interval observation or propose clips; optional preview review can suggest an evidenced revision. Neither can approve a plan, export media, select filesystem paths or execute shell commands.
 - **Make the cut yours.** Play source intervals, trim, delete, reorder or add human-selected clips. Approval is tied to the saved plan's digest; an edit requires fresh approval.
-- **Finish with actual media.** Export H.264 MP4 at 640×360/30 fps, with source audio normalized to AAC or explicitly muted. Verify streams, duration and a full decode before treating the file as complete.
+- **Finish with actual media.** Export H.264 MP4 at 30 fps as a 640×360 draft, 1920×1080, vertical 1080×1920 or square 1080×1080. Choose bars, centre crop or a blurred fill, and optionally burn in captions from an SRT/VTT file. Source audio is normalized to AAC or explicitly muted. Clip previews are renders through the export pipeline, byte-identical to the exported clip. Verify streams, duration and a full decode before treating the file as complete.
 
 Sparse frames do not establish unseen events or audio understanding. This is a bounded rough-cut workflow, not a full timeline editor or source-quality passthrough.
 

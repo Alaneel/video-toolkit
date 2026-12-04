@@ -52,14 +52,27 @@ All locally observed frames stay in the task, but each new model request uses at
 1. **Sources & intent:** choose one local video initially, or up to three with the default limit. Choose an independent task-parent directory outside the repository. Enter the desired visual content, approximate duration and budgets. Create a task to probe streams and fingerprint the original without modifying it.
 2. **Observed frames:** generate the local timestamped storyboard. Review what was actually sampled. Grant explicit consent only for footage you may send to OpenAI; this includes bounded follow-up JPEG observations, intent, source IDs, timestamps and dimensions. No original paths, source video or audio are included in the model request. Intent and images can still contain sensitive information.
 3. **Ask the vision model:** the real backend can request a bounded interval observation or propose evidence-linked clips. The interface records reasons and uncertainty, requested and returned model IDs, prompt version, sample identities, usage and failure states. It does not claim complete-video or audio understanding. A missing key disables this action; an HTTP/schema/budget error is shown, not replaced by fabricated candidates.
-4. **Human review:** play each interval with source audio, inspect additional local frames, change in/out points, reject clips, change order, or add explicitly human-selected intervals. Save edits, then confirm that exact saved plan. A dirty or subsequently changed plan is not exportable under an old confirmation.
+4. **Human review:** play each clip as it will export (framing, captions and audio), inspect additional local frames, change in/out points, reject clips, change order, or add explicitly human-selected intervals. Save edits, then confirm that exact saved plan. A dirty or subsequently changed plan is not exportable under an old confirmation.
 5. **Result:** export the confirmed plan. Open/play the completed file and use re-check to verify it again. Success requires expected streams/duration and a full decode, not merely a zero exit code or a file on disk.
 
 The expandable **Manual workflow — no AI** option lets you test human editing and local export without credentials. Its first bounded interval is explicitly labeled manual; it is neither semantic selection nor a model demonstration.
 
 ## Media policy
 
-The first version deliberately exports a single format: H.264 MP4, 640×360 letterboxed, 30 fps. The `PreserveWithSilence` policy uses the first audio stream, re-encodes to stereo AAC at 48 kHz, and supplies silence when a clip has no audio. It is not source-quality passthrough. `Mute` exports no audio stream. Clips are hard cuts without transitions, subtitles, voiceover or a full timeline editor. Preview uses a separately managed ffplay process; if unavailable, install it before claiming playback validation.
+Export is H.264 MP4 at 30 fps. The plan's output spec (`crates/video_agent/src/render.rs`) chooses the canvas and how the source fills it.
+
+- **Canvas:** Draft 640×360 (the default, and the only format before output specs), Landscape 1920×1080, Vertical 1080×1920 or Square 1080×1080.
+- **Fit:**
+  - the whole picture with bars;
+  - fill and crop the centre;
+  - the whole picture over a blurred fill.
+- **Captions:** attach a SubRip or WebVTT file per source. Its timed lines are stored in the plan and burned in with libass and the bundled DM Sans Bold. Captions are sized to the canvas and sit higher on vertical video, clear of platform buttons. Scripts DM Sans lacks fall back to system fonts.
+
+The output spec is part of the edit plan, so changing the framing or captions changes the plan digest and needs a new confirmation. A plan that keeps the default output serializes exactly as before, so existing approvals and cached shards stay valid. Every shard and the final file are checked for the canvas size, as well as duration, audio and a full decode.
+
+Clip previews are renders, not seeks into the source. Playing a clip renders it through the same filter chain, encoder settings and audio policy as export, then plays that file. A real-FFmpeg test checks that the reviewed render is byte-identical to the exported clip. This also makes previews frame-accurate: a player seeking in a source starts at the previous keyframe, which can be seconds early. Unsaved draft settings can be previewed before they are saved.
+
+The `PreserveWithSilence` policy uses the first audio stream, re-encodes to stereo AAC at 48 kHz, and supplies silence when a clip has no audio. It is not source-quality passthrough. `Mute` exports no audio stream. Clips are hard cuts without transitions, voiceover or a full timeline editor. Preview plays the rendered clip in a separately managed ffplay process; if ffplay is unavailable, install it before claiming playback validation.
 
 Inputs must be ordinary local media files, not network URLs or playlists. The model never supplies a filesystem path, executable or codec argument. Fixed FFmpeg/ffprobe calls disable overwrite and use bounded timeouts. Output is stored separately under the task; no original is changed or silently replaced.
 

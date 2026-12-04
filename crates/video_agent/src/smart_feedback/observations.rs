@@ -404,6 +404,7 @@ mod tests {
             }],
             summary: "Fixture".into(),
             audio_policy: AudioPolicy::Mute,
+            output: Default::default(),
         };
         let selected = select_sources(&assets, &samples, &plan);
         assert_eq!(selected.len(), 8);

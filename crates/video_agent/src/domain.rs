@@ -142,6 +142,10 @@ pub struct EditPlan {
     pub clips: Vec<Clip>,
     pub summary: String,
     pub audio_policy: AudioPolicy,
+    /// Framing and captions. Left out of the JSON when it is the original
+    /// 640×360 export, so existing plans keep their digests and approvals.
+    #[serde(default, skip_serializing_if = "crate::render::OutputSpec::is_default")]
+    pub output: crate::render::OutputSpec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

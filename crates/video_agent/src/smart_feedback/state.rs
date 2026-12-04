@@ -823,6 +823,7 @@ mod tests {
                 }],
                 summary: "MANUAL state fixture".into(),
                 audio_policy: AudioPolicy::Mute,
+                output: Default::default(),
             }),
             approval: None,
             status: TaskStatus::Review,

@@ -2,7 +2,7 @@ use crate::domain::*;
 use crate::execution::Clock;
 use crate::store::{event, invalid, now};
 use crate::vision::VisionProvider;
-use crate::{batch, media, store};
+use crate::{batch, media, render, store};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1024,6 +1024,13 @@ impl Workspace {
                         .collect(),
                     summary,
                     audio_policy: AudioPolicy::PreserveWithSilence,
+                    // Framing and captions are a human choice; a new model
+                    // draft keeps whatever the previous draft had.
+                    output: task
+                        .plan
+                        .as_ref()
+                        .map(|p| p.output.clone())
+                        .unwrap_or_default(),
                 };
                 validate_plan(task, &plan, true)?;
                 if plan
@@ -1097,6 +1104,11 @@ impl Workspace {
             clips,
             summary: "MANUAL workflow draft — no AI selection or semantic-quality claim".into(),
             audio_policy: AudioPolicy::PreserveWithSilence,
+            output: task
+                .plan
+                .as_ref()
+                .map(|p| p.output.clone())
+                .unwrap_or_default(),
         };
         validate_plan(&task, &plan, false)?;
         task.plan = Some(plan);
@@ -1244,13 +1256,14 @@ impl Workspace {
                     "Existing output was modified; refusing to replace it",
                 ));
             }
-            media::verify_output(
+            let info = media::verify_output(
                 &output,
                 expected_ms,
                 expect_audio,
                 cancel,
                 clock.timeout(task.limits.process_timeout_secs)?,
             )?;
+            render::check_frame(&info, plan.output.frame)?;
             check_sources_during(task, cancel, clock)?;
             task.export.as_mut().unwrap().completed_at = Some(now());
             task.status = TaskStatus::Completed;
@@ -1274,13 +1287,14 @@ impl Workspace {
                 .find(|a| a.id == clip.source_id)
                 .unwrap()
                 .clone();
-            let key = media::digest(&serde_json::to_vec(&(
-                "h264-640x360-fps30-aac48k-stereo-v1",
+            let key = render::shard_key(
                 &asset.sha256,
                 clip.start_ms,
                 clip.end_ms,
                 plan.audio_policy,
-            ))?);
+                &plan.output,
+                &asset.id,
+            )?;
             let path = shards.join(format!("{key}.mp4"));
             let expected = clip.end_ms - clip.start_ms;
             let existing = task.shards.iter().find(|s| s.clip_digest == key).cloned();
@@ -1297,13 +1311,14 @@ impl Workspace {
                 {
                     return Err(invalid("Cached shard changed; refusing to reuse it"));
                 }
-                media::verify_output(
+                let info = media::verify_output(
                     &path,
                     expected,
                     expect_audio,
                     cancel,
                     clock.timeout(task.limits.process_timeout_secs)?,
                 )?;
+                render::check_frame(&info, plan.output.frame)?;
                 event(
                     task,
                     "shard_reused",
@@ -1324,6 +1339,7 @@ impl Workspace {
                     &asset,
                     clip,
                     plan.audio_policy,
+                    &plan.output,
                     &partial,
                     cancel,
                     clock.timeout(task.limits.process_timeout_secs)?,
@@ -1335,6 +1351,7 @@ impl Workspace {
                     cancel,
                     clock.timeout(task.limits.process_timeout_secs)?,
                 )?;
+                render::check_frame(&info, plan.output.frame)?;
                 let sha256 = media::hash_file_bounded(
                     &partial,
                     cancel,
@@ -1373,6 +1390,7 @@ impl Workspace {
             cancel,
             clock.timeout(task.limits.process_timeout_secs)?,
         )?;
+        render::check_frame(&info, plan.output.frame)?;
         let sha256 = media::hash_file_bounded(
             &partial,
             cancel,
@@ -1398,7 +1416,7 @@ impl Workspace {
         std::fs::File::open(&exports)?.sync_all()?;
         task.export.as_mut().unwrap().completed_at = Some(now());
         task.status = TaskStatus::Completed;
-        event(task, "export_complete", "Verified H.264 MP4 published atomically without overwriting. Audio policy and duration checked; all streams decoded successfully.");
+        event(task, "export_complete", "Verified H.264 MP4 published atomically without overwriting. Audio policy, duration and frame size checked; all streams decoded successfully.");
         Ok(())
     }
 
@@ -1462,11 +1480,92 @@ impl Workspace {
         clip: &Clip,
         cancel: &CancelToken,
     ) -> Result<std::process::Child> {
+        let path = self.render_clip_preview(clip, cancel)?;
+        media::play(&path)
+    }
+
+    /// Preview a clip with the draft's audio and output, before they are
+    /// saved: what you see is what saving and exporting that draft gives.
+    pub fn spawn_draft_preview(
+        &self,
+        clip: &Clip,
+        audio: AudioPolicy,
+        output: &render::OutputSpec,
+        cancel: &CancelToken,
+    ) -> Result<std::process::Child> {
+        let path = self.render_preview(clip, Some((audio, output.clone())), cancel)?;
+        media::play(&path)
+    }
+
+    /// Render one clip exactly as export would (same framing, captions,
+    /// audio policy and encoder) and return the file. Playing a render
+    /// instead of seeking in the source is also frame-accurate: a player
+    /// seeking in the source starts on the previous keyframe.
+    pub fn render_clip_preview(&self, clip: &Clip, cancel: &CancelToken) -> Result<PathBuf> {
+        self.render_preview(clip, None, cancel)
+    }
+
+    fn render_preview(
+        &self,
+        clip: &Clip,
+        draft: Option<(AudioPolicy, render::OutputSpec)>,
+        cancel: &CancelToken,
+    ) -> Result<PathBuf> {
         let _lock = store::lock(&self.dir)?;
         let task = self.usable_with(cancel)?;
         validate_clip(&task, clip)?;
-        let asset = task.assets.iter().find(|a| a.id == clip.source_id).unwrap();
-        media::preview(asset, clip)
+        if let Some((_, output)) = &draft {
+            output.validate(task.assets.iter().map(|a| a.id.as_str()))?;
+        }
+        let asset = task
+            .assets
+            .iter()
+            .find(|a| a.id == clip.source_id)
+            .unwrap()
+            .clone();
+        let (audio, output) = draft.unwrap_or_else(|| {
+            task.plan
+                .as_ref()
+                .map(|p| (p.audio_policy, p.output.clone()))
+                .unwrap_or((
+                    AudioPolicy::PreserveWithSilence,
+                    render::OutputSpec::default(),
+                ))
+        });
+        let timeout = Duration::from_secs(task.limits.process_timeout_secs);
+        let expect_audio = audio == AudioPolicy::PreserveWithSilence;
+        let expected = clip.end_ms - clip.start_ms;
+        let renders = store::owned_dir(&self.dir, "clip-previews")?;
+        let key = render::shard_key(
+            &asset.sha256,
+            clip.start_ms,
+            clip.end_ms,
+            audio,
+            &output,
+            &asset.id,
+        )?;
+        let path = renders.join(format!("{key}.mp4"));
+        if path.exists() {
+            store::regular(&path)?;
+            let info = media::verify_output(&path, expected, expect_audio, cancel, timeout)?;
+            render::check_frame(&info, output.frame)?;
+            return Ok(path);
+        }
+        let temporary = tempfile::Builder::new()
+            .prefix("rendering-")
+            .tempdir_in(&renders)?;
+        let partial = temporary.path().join("partial.mp4");
+        media::shard(&asset, clip, audio, &output, &partial, cancel, timeout)?;
+        let info = media::verify_output(&partial, expected, expect_audio, cancel, timeout)?;
+        render::check_frame(&info, output.frame)?;
+        cancel.check()?;
+        match fs::hard_link(&partial, &path) {
+            Ok(()) => {}
+            // Another render of the same clip finished first; it is identical.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(path)
     }
 }
 
@@ -1731,6 +1830,8 @@ pub(crate) fn validate_plan(task: &Task, plan: &EditPlan, model: bool) -> Result
     if plan.revision == 0 || plan.clips.len() > 120 || plan.summary.len() > 16000 {
         return Err(invalid("Edit plan exceeds limits"));
     }
+    plan.output
+        .validate(task.assets.iter().map(|a| a.id.as_str()))?;
     let mut ids = HashSet::new();
     let mut total = 0u64;
     let mut ranges: Vec<(&str, u64, u64)> = Vec::new();
@@ -2228,6 +2329,7 @@ mod rejection_accounting_tests {
             }],
             summary: "Validator fixture only".into(),
             audio_policy: AudioPolicy::Mute,
+            output: Default::default(),
         };
         assert!(validate_plan(&task, &plan, true).is_err());
         plan.clips[0].end_ms = 43_125;
@@ -2294,6 +2396,7 @@ mod integrity_load_tests {
             }],
             summary: "File integrity fixture only".into(),
             audio_policy: AudioPolicy::Mute,
+            output: Default::default(),
         };
         let mut task = Task {
             schema_version: 1,
