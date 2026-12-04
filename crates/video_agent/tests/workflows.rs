@@ -1347,6 +1347,36 @@ fn real_whisper_transcribes_synthesized_speech_with_word_timestamps() {
         workspace.transcribe(&engine, &cancelled),
         Err(AgentError::Cancelled)
     ));
+    // Cancelling while whisper-cli runs stops and reaps it and records nothing.
+    let running = |root: &std::path::Path| {
+        Command::new("pgrep")
+            .args(["-f", &format!("whisper-cli.*{}", root.display())])
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    };
+    let midway = CancelToken::default();
+    let (started, stopped) = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !running(root.path()) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let started = running(root.path());
+            midway.cancel();
+            started
+        });
+        let result = workspace.transcribe(&engine, &midway);
+        (watcher.join().unwrap(), result)
+    });
+    assert!(started, "whisper-cli was never observed running");
+    assert!(matches!(stopped, Err(AgentError::Cancelled)), "{stopped:?}");
+    assert!(!running(root.path()), "whisper-cli outlived cancellation");
+    let after_cancel = workspace.load().unwrap();
+    assert!(after_cancel
+        .transcription
+        .as_ref()
+        .is_none_or(|journal| journal.records.is_empty()));
     let task = workspace.transcribe(&engine, &cancel).unwrap();
     let record = &task.transcription.as_ref().unwrap().records[0];
     assert_eq!(

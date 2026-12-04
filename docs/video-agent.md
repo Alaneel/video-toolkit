@@ -137,7 +137,7 @@ cargo test --locked -p video_agent -- --ignored --test-threads=1 --nocapture
 python3 -m unittest discover -s evals/video-agent -p 'test_*.py' -v
 ```
 
-The ignored `real_whisper_transcribes_synthesized_speech_with_word_timestamps` test needs `whisper-cli`, an already downloaded model (`VIDEO_AGENT_TEST_SPEECH_MODEL`, default `base.en`) and macOS `say`. It never downloads a model. CI skips it because its runners have no whisper.cpp. Ordinary tests cover transcript storage, resume, cancellation, tamper handling and the whisper JSON parser with a labelled simulated engine.
+The ignored `real_whisper_transcribes_synthesized_speech_with_word_timestamps` test needs `whisper-cli`, an already downloaded model (`VIDEO_AGENT_TEST_SPEECH_MODEL`, default `base.en`) and macOS `say`. It never downloads a model. It also cancels a run while `whisper-cli` is working and checks that the process is gone and nothing was recorded. CI skips it because its runners have no whisper.cpp. It has passed locally on macOS Apple Silicon with Homebrew whisper.cpp 1.9.6 and `base.en`; that run checks transcription only, not planning or export with transcripts. Ordinary tests cover transcript storage, resume, cancellation, tamper handling and the whisper JSON parser with a labelled simulated engine.
 
 Scripted providers are labeled simulations. The public-material harness, frozen tasks, interval baseline and human rubric are in [the evaluation guide](../evals/video-agent/README.md). Legal source and attribution are documented there and in [the materials notes](video-agent-materials.md).
 
