@@ -1294,3 +1294,90 @@ fn vertical_blurred_captioned_export_matches_its_preview_render() {
         preview_sha
     );
 }
+
+/// Real local speech recognition. Needs FFmpeg, `whisper-cli` (whisper.cpp),
+/// an already downloaded model (`VIDEO_AGENT_TEST_SPEECH_MODEL`, default
+/// `base.en`) and macOS `say` to synthesize known speech. It never downloads a
+/// model. CI skips it (`--skip real_whisper`) because runners lack whisper.cpp.
+#[test]
+#[ignore]
+fn real_whisper_transcribes_synthesized_speech_with_word_timestamps() {
+    let root = tempfile::tempdir().unwrap();
+    let speech = root.path().join("speech.aiff");
+    let sentence = "The quick brown fox jumps over the lazy dog. Then the bunny wakes up.";
+    assert!(Command::new("say")
+        .arg("-o")
+        .arg(&speech)
+        .arg(sentence)
+        .status()
+        .unwrap()
+        .success());
+    let path = root.path().join("speech.mp4");
+    assert!(Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-n", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=320x180:rate=30:duration=8")
+        .arg("-i")
+        .arg(&speech)
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-af",
+            "apad",
+            "-t",
+            "8",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let workspace = task(root.path(), &[path]);
+    let model = std::env::var("VIDEO_AGENT_TEST_SPEECH_MODEL").unwrap_or_else(|_| "base.en".into());
+    let cancel = CancelToken::default();
+    let engine = WhisperCli::locate(&model, None, &cancel).unwrap();
+    // A pre-cancelled run records nothing.
+    let cancelled = CancelToken::default();
+    cancelled.cancel();
+    assert!(matches!(
+        workspace.transcribe(&engine, &cancelled),
+        Err(AgentError::Cancelled)
+    ));
+    let task = workspace.transcribe(&engine, &cancel).unwrap();
+    let record = &task.transcription.as_ref().unwrap().records[0];
+    assert_eq!(
+        record.granularity,
+        Some(video_agent::transcript::TimestampGranularity::Word)
+    );
+    let transcripts = Workspace::read_transcripts(workspace.task_dir()).unwrap();
+    let transcript = &transcripts[0];
+    let text = transcript.text().to_lowercase();
+    for word in ["quick", "fox", "lazy", "bunny"] {
+        assert!(text.contains(word), "{word} missing from: {text}");
+    }
+    let mut previous = 0;
+    for word in &transcript.words {
+        assert!(word.start_ms >= previous && word.start_ms <= word.end_ms);
+        assert!(word.end_ms <= task.assets[0].duration_ms);
+        previous = word.start_ms;
+    }
+    let fox = transcript
+        .words
+        .iter()
+        .find(|w| w.text.to_lowercase().starts_with("fox"))
+        .unwrap();
+    assert!(fox.start_ms < 4000, "fox is spoken early: {fox:?}");
+    eprintln!(
+        "{} words; engine {:?}; first: {:?}",
+        transcript.words.len(),
+        transcript.engine,
+        &transcript.words[..3.min(transcript.words.len())]
+    );
+    // Resume is a no-op that reuses the verified transcript.
+    let again = workspace.transcribe(&engine, &cancel).unwrap();
+    assert_eq!(again.transcription, task.transcription);
+}

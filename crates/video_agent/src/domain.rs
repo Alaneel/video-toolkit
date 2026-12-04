@@ -160,6 +160,7 @@ pub struct Approval {
 pub enum TaskStatus {
     Created,
     Sampling,
+    Transcribing,
     AwaitingConsent,
     Analyzing,
     Review,
@@ -295,6 +296,13 @@ pub struct Task {
     pub usage: Usage,
     /// Consent covers JPEG samples up to max_frames for these exact asset hashes.
     pub cloud_consent: bool,
+    /// True only when consent was granted under wording that names local
+    /// transcript text; older frame-only consent never sends a transcript.
+    #[serde(default)]
+    pub consent_covers_transcript: bool,
+    /// Local speech transcription journal: engine identity and per-source records.
+    #[serde(default)]
+    pub transcription: Option<crate::transcript::Transcription>,
     pub export: Option<ExportRecord>,
     pub shards: Vec<Shard>,
     pub history: Vec<Event>,

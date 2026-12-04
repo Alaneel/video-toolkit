@@ -19,6 +19,14 @@ All notable changes to Video Toolkit are documented here. The project follows [S
 - Framing and captions are part of the edit plan, so they are covered by approval. Plans with the default output keep their digests, approvals and cached shards. Shards and finished files are checked for the canvas size.
 - Clip previews now render the clip through the export pipeline and play the result, including unsaved draft settings. The preview is byte-identical to the exported clip and frame-accurate; seeking in the source started at the previous keyframe.
 
+### Video Agent: local speech transcript
+
+- Add an optional local transcription stage using whisper.cpp's `whisper-cli`, invoked with fixed arguments, a bounded timeout and a reaped child on cancel. Audio is never uploaded. `whisper-rs` was evaluated and not adopted: its current release needs Rust 1.88 (above the tested 1.87 minimum), adds a C++/CMake/bindgen build to every CI platform and leaves one more dependency without a recoverable licence text.
+- Download ggml speech models only after explicit per-model consent that names the exact byte size. Downloads come from a pinned Hugging Face revision, are size- and SHA-256-verified while streaming, are published without overwriting into the application data directory, and are re-verified before each use. No model is bundled.
+- Store word-level transcripts (segment-level when the engine reports no token timestamps) as content-addressed task files journaled in `task.json`, bound to the source hash and engine identity. Transcription resumes, cancels and recovers interrupted publications like the other stages. Altered files are never read and are moved aside rather than overwritten.
+- Desktop **Speech transcript · local** card and `agent-task models`, `download-model`, `transcribe` and `transcript` commands.
+- Cloud consent wording now names transcript text. Consent granted under the older frame-only wording does not cover transcripts.
+
 ### Reliability hardening
 
 - Patch dependency advisories: `pypdf` 6.21.4 and `soupsieve` 4.0.0 in the workflow runtime; `bytes` 1.12.2, `rand` 0.8.8, and `reqwest` 0.12 for the Video Agent client (`rustls` 0.23.46, `rustls-webpki` 0.103.17). `webpki-roots` is now CDLA-Permissive-2.0.

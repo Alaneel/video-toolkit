@@ -831,6 +831,8 @@ mod tests {
             limits: Limits::default(),
             usage: Usage::default(),
             cloud_consent: false,
+            consent_covers_transcript: false,
+            transcription: None,
             export: None,
             shards: vec![],
             history: vec![],

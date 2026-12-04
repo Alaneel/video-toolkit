@@ -1,6 +1,7 @@
 use crate::domain::*;
 use crate::execution::Clock;
 use crate::store::{event, invalid, now};
+use crate::transcript::{self, SpeechEngine, Transcript, TranscriptRecord, TranscriptStatus};
 use crate::vision::VisionProvider;
 use crate::{batch, media, render, store};
 use std::collections::HashSet;
@@ -77,7 +78,7 @@ impl Workspace {
             dir: fs::canonicalize(temp.into_path())?,
         };
         let _lock = store::lock(&workspace.dir)?;
-        for name in ["frames", "previews", "shards", "exports"] {
+        for name in ["frames", "previews", "shards", "exports", "transcripts"] {
             store::owned_dir(&workspace.dir, name)?;
         }
         let task_id = workspace.dir.file_name().unwrap().to_string_lossy().into();
@@ -136,6 +137,8 @@ impl Workspace {
             limits,
             usage: Usage::default(),
             cloud_consent: false,
+            consent_covers_transcript: false,
+            transcription: None,
             export: None,
             shards: vec![],
             history: vec![],
@@ -225,6 +228,7 @@ impl Workspace {
                     task.status = TaskStatus::Stale;
                     task.approval = None;
                     task.cloud_consent = false;
+                    task.consent_covers_transcript = false;
                     task.last_error = Some(error.to_string());
                     event(&mut task, "source_invalidated", "An input no longer matches its recorded fingerprint. Create a new task to re-inspect it.");
                     store::save(&self.dir, &task)?;
@@ -270,6 +274,7 @@ impl Workspace {
                     task.status = TaskStatus::Stale;
                     task.approval = None;
                     task.cloud_consent = false;
+                    task.consent_covers_transcript = false;
                 }
             }
             task.last_error = Some(error.to_string());
@@ -410,6 +415,7 @@ impl Workspace {
                             task.status = TaskStatus::Stale;
                             task.approval = None;
                             task.cloud_consent = false;
+                            task.consent_covers_transcript = false;
                         }
                     }
                 }
@@ -695,13 +701,258 @@ impl Workspace {
             &mut task,
             "cloud_consent",
             if consent {
-                "User allows JPEG samples (including bounded follow-up observations), source IDs, timestamps, intent, and media dimensions to be sent to configured OpenAI vision model. Original video and audio remain local."
+                CONSENT_WORDING
             } else {
-                "User revoked permission to send any samples to the model."
+                "User revoked permission to send any samples or transcript text to the model."
             },
         );
+        task.consent_covers_transcript = consent;
         store::save(&self.dir, &task)?;
         Ok(task)
+    }
+
+    /// Local speech transcription of every audio-bearing source. Completed
+    /// sources are reused; a cancelled or failed run keeps them. Nothing is
+    /// sent anywhere: the engine runs on this machine.
+    pub fn transcribe(&self, engine: &dyn SpeechEngine, cancel: &CancelToken) -> Result<Task> {
+        let _lock = store::lock(&self.dir)?;
+        let mut task = self.usable_with(cancel)?;
+        let clock = Clock::new(&self.dir, &mut task)?;
+        let previous_status = task.status;
+        let result = (|| {
+            cancel.check()?;
+            let identity = engine.identity().clone();
+            match &task.transcription {
+                Some(existing) if existing.engine != identity => {
+                    return Err(invalid(format!(
+                        "This task was transcribed with {} ({}). Resume with the same engine and model, or create a new task to use another one.",
+                        existing.engine.model_id, existing.engine.backend
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    task.transcription = Some(transcript::Transcription {
+                        engine: identity.clone(),
+                        records: vec![],
+                    });
+                }
+            }
+            task.status = TaskStatus::Transcribing;
+            store::save(&self.dir, &task)?;
+            let transcripts = store::owned_dir(&self.dir, "transcripts")?;
+            for asset in task.assets.clone() {
+                cancel.check()?;
+                if self.reuse_transcript(&mut task, &asset, &identity, cancel, &clock)? {
+                    continue;
+                }
+                if !asset.has_audio {
+                    self.record_transcript(
+                        &mut task,
+                        TranscriptRecord {
+                            source_id: asset.id.clone(),
+                            source_sha256: asset.sha256.clone(),
+                            status: TranscriptStatus::NoAudio,
+                            path: None,
+                            sha256: None,
+                            granularity: None,
+                            word_count: 0,
+                            completed_at: now(),
+                        },
+                    )?;
+                    event(
+                        &mut task,
+                        "transcript_no_audio",
+                        format!("{} has no audio stream; nothing to transcribe.", asset.id),
+                    );
+                    store::save(&self.dir, &task)?;
+                    continue;
+                }
+                if asset.duration_ms > transcript::MAX_TRANSCRIBE_SOURCE_MS {
+                    return Err(invalid(format!(
+                        "{} is longer than the 4-hour transcription limit",
+                        asset.id
+                    )));
+                }
+                check_sources_during(&task, cancel, &clock)?;
+                let timeout = clock.timeout(task.limits.process_timeout_secs)?;
+                let temporary = tempfile::Builder::new()
+                    .prefix("transcribe-")
+                    .tempdir_in(&transcripts)?;
+                let raw = engine.transcribe(&asset, temporary.path(), cancel, timeout)?;
+                cancel.check()?;
+                let built = Transcript::from_raw(&asset, &identity, raw)?;
+                let (bytes, digest) = transcript::encode(&built)?;
+                // The source must not have changed while it was being heard.
+                check_sources_during(&task, cancel, &clock)?;
+                let path = transcript::transcript_path(&self.dir, &asset.id, &digest);
+                // Content-addressed publication: an existing file of this name
+                // is accepted only if it has exactly these bytes. An altered
+                // one is moved aside for inspection, never overwritten.
+                if path.exists()
+                    && transcript::read_file(&path, &digest, &asset, &identity).is_err()
+                {
+                    let aside = transcripts.join(format!(
+                        "{}-{digest}.invalid-{}",
+                        asset.id,
+                        std::time::SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_nanos())
+                    ));
+                    fs::rename(&path, &aside)?;
+                    event(&mut task, "transcript_quarantined", format!("{}: an altered file at this transcript's content address was moved aside, not overwritten.", asset.id));
+                }
+                if !path.exists() {
+                    let partial = temporary.path().join("transcript.canonical.json");
+                    fs::write(&partial, &bytes)?;
+                    FileSync::sync(&partial)?;
+                    fs::hard_link(&partial, &path)?;
+                    #[cfg(unix)]
+                    FileSync::sync(&transcripts)?;
+                }
+                self.record_transcript(
+                    &mut task,
+                    TranscriptRecord {
+                        source_id: asset.id.clone(),
+                        source_sha256: asset.sha256.clone(),
+                        status: TranscriptStatus::Complete,
+                        path: Some(path),
+                        sha256: Some(digest),
+                        granularity: Some(built.granularity),
+                        word_count: built.words.len() as u32,
+                        completed_at: now(),
+                    },
+                )?;
+                event(
+                    &mut task,
+                    "transcript_complete",
+                    serde_json::to_string(&serde_json::json!({
+                        "source_id": asset.id, "words": built.words.len(), "segments": built.segments.len(),
+                        "granularity": built.granularity, "backend": identity.backend, "model_id": identity.model_id,
+                        "boundary": "local speech recognition; no audio or transcript text was sent anywhere",
+                    }))?,
+                );
+                store::save(&self.dir, &task)?;
+            }
+            task.status = match previous_status {
+                TaskStatus::Created
+                | TaskStatus::AwaitingConsent
+                | TaskStatus::Review
+                | TaskStatus::Completed => previous_status,
+                _ if task.plan.is_some() => TaskStatus::Review,
+                _ if task.samples.is_empty() => TaskStatus::Created,
+                _ if task.cloud_consent => TaskStatus::Review,
+                _ => TaskStatus::AwaitingConsent,
+            };
+            event(
+                &mut task,
+                "transcription_complete",
+                "Every audio-bearing source has a verified local transcript.",
+            );
+            Ok(())
+        })();
+        self.finish(&mut task, &clock, result)
+    }
+
+    /// Reuses a recorded transcript that still verifies, or adopts a verified
+    /// content-addressed file published just before an interruption. A missing
+    /// or altered file is dropped from the journal so the source is redone.
+    fn reuse_transcript(
+        &self,
+        task: &mut Task,
+        asset: &Asset,
+        identity: &transcript::EngineIdentity,
+        cancel: &CancelToken,
+        clock: &Clock,
+    ) -> Result<bool> {
+        let recorded = task
+            .transcription
+            .as_ref()
+            .and_then(|t| t.record(&asset.id))
+            .cloned();
+        if let Some(record) = recorded {
+            if record.status == TranscriptStatus::NoAudio {
+                return Ok(true);
+            }
+            let (Some(path), Some(digest)) = (&record.path, &record.sha256) else {
+                return Err(invalid("Invalid persisted transcript record"));
+            };
+            clock.timeout(task.limits.process_timeout_secs)?;
+            cancel.check()?;
+            match transcript::read_file(path, digest, asset, identity) {
+                Ok(_) => return Ok(true),
+                Err(error) => {
+                    if let Some(t) = task.transcription.as_mut() {
+                        t.records.retain(|r| r.source_id != asset.id);
+                    }
+                    event(
+                        task,
+                        "transcript_invalidated",
+                        format!("{}: {error}. It will be transcribed again.", asset.id),
+                    );
+                    store::save(&self.dir, task)?;
+                    return Ok(false);
+                }
+            }
+        }
+        let transcripts = store::owned_dir(&self.dir, "transcripts")?;
+        let prefix = format!("{}-", asset.id);
+        let mut names: Vec<_> = fs::read_dir(&transcripts)?
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&prefix) && name.ends_with(".json"))
+            .collect();
+        names.sort();
+        for name in names {
+            cancel.check()?;
+            let digest = &name[prefix.len()..name.len() - 5];
+            if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let path = transcripts.join(&name);
+            if let Ok(found) = transcript::read_file(&path, digest, asset, identity) {
+                self.record_transcript(
+                    task,
+                    TranscriptRecord {
+                        source_id: asset.id.clone(),
+                        source_sha256: asset.sha256.clone(),
+                        status: TranscriptStatus::Complete,
+                        path: Some(path),
+                        sha256: Some(digest.to_string()),
+                        granularity: Some(found.granularity),
+                        word_count: found.words.len() as u32,
+                        completed_at: now(),
+                    },
+                )?;
+                event(task, "transcript_recovered", format!("{}: adopted a verified transcript published before an interruption; no second transcription.", asset.id));
+                store::save(&self.dir, task)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn record_transcript(&self, task: &mut Task, record: TranscriptRecord) -> Result<()> {
+        let transcription = task
+            .transcription
+            .as_mut()
+            .ok_or_else(|| invalid("Transcription journal is missing"))?;
+        transcription
+            .records
+            .retain(|r| r.source_id != record.source_id);
+        transcription.records.push(record);
+        transcription.records.sort_by(|a, b| {
+            let index = |id: &str| task_source_index(id);
+            index(&a.source_id).cmp(&index(&b.source_id))
+        });
+        Ok(())
+    }
+
+    /// Verified transcripts of a task, in source order. Read-only: it attests
+    /// file integrity and source binding but not that sources are unchanged.
+    pub fn read_transcripts(dir: &Path) -> Result<Vec<Transcript>> {
+        let canonical = fs::canonicalize(dir)?;
+        let task = store::read(&canonical)?;
+        transcripts_of(&task)
     }
 
     pub fn analyze(&self, provider: &dyn VisionProvider, cancel: &CancelToken) -> Result<Task> {
@@ -1569,6 +1820,42 @@ impl Workspace {
     }
 }
 
+pub(crate) const CONSENT_WORDING: &str = "User allows JPEG samples (including bounded follow-up observations), source IDs, timestamps, intent, media dimensions, and text from this task's local speech transcripts (words with their timestamps) to be sent to the configured OpenAI vision model. Original video and audio files remain local; speech is recognized on this machine.";
+
+fn task_source_index(id: &str) -> usize {
+    id.strip_prefix("source-")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(usize::MAX)
+}
+
+/// Every completed transcript of a task, verified against its journal entry.
+pub(crate) fn transcripts_of(task: &Task) -> Result<Vec<Transcript>> {
+    let Some(transcription) = &task.transcription else {
+        return Ok(vec![]);
+    };
+    let mut out = Vec::new();
+    for record in &transcription.records {
+        if record.status != TranscriptStatus::Complete {
+            continue;
+        }
+        let asset = task
+            .assets
+            .iter()
+            .find(|a| a.id == record.source_id)
+            .ok_or_else(|| invalid("Transcript names an unknown source"))?;
+        let (Some(path), Some(digest)) = (&record.path, &record.sha256) else {
+            return Err(invalid("Invalid persisted transcript record"));
+        };
+        out.push(transcript::read_file(
+            path,
+            digest,
+            asset,
+            &transcription.engine,
+        )?);
+    }
+    Ok(out)
+}
+
 struct FileSync;
 impl FileSync {
     fn sync(path: &Path) -> Result<()> {
@@ -2072,6 +2359,8 @@ mod rejection_accounting_tests {
                 ..Usage::default()
             },
             cloud_consent: true,
+            consent_covers_transcript: false,
+            transcription: None,
             export: None,
             shards: vec![],
             history: vec![],
@@ -2414,6 +2703,8 @@ mod integrity_load_tests {
             limits: Limits::default(),
             usage: Usage::default(),
             cloud_consent: false,
+            consent_covers_transcript: false,
+            transcription: None,
             export: None,
             shards: vec![],
             history: vec![],
@@ -2557,5 +2848,314 @@ mod integrity_load_tests {
         assert!(error
             .to_string()
             .contains("lack verified decoded-frame timecodes"));
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+    use crate::transcript::{simulated_transcript, SimulatedSpeech, TimestampGranularity};
+
+    // Inert source bytes: the simulated engine never decodes media. Real
+    // whisper.cpp runs are covered by the ignored suite and the evidence run.
+    fn fixture(root: &Path, audio: &[bool]) -> Workspace {
+        let parent = fs::canonicalize(root).unwrap();
+        let dir = parent.join("task");
+        fs::create_dir(&dir).unwrap();
+        let workspace = Workspace { dir: dir.clone() };
+        let assets = audio
+            .iter()
+            .enumerate()
+            .map(|(index, has_audio)| {
+                let input = parent.join(format!("speech-{index}.bin"));
+                fs::write(&input, format!("inert source {index}")).unwrap();
+                let metadata = input.metadata().unwrap();
+                Asset {
+                    id: format!("source-{}", index + 1),
+                    path: input.clone(),
+                    sha256: media::hash_file(&input).unwrap(),
+                    size: metadata.len(),
+                    modified_ns: modified_ns(&metadata),
+                    duration_ms: 10_000,
+                    width: 16,
+                    height: 16,
+                    has_audio: *has_audio,
+                }
+            })
+            .collect();
+        let task = Task {
+            schema_version: 1,
+            id: "task".into(),
+            created_at: now(),
+            intent: "Transcript storage test only".into(),
+            target_duration_ms: 1000,
+            assets,
+            samples: vec![],
+            model_calls: vec![],
+            plan: None,
+            approval: None,
+            status: TaskStatus::Created,
+            last_error: None,
+            limits: Limits::default(),
+            usage: Usage::default(),
+            cloud_consent: false,
+            consent_covers_transcript: false,
+            transcription: None,
+            export: None,
+            shards: vec![],
+            history: vec![],
+        };
+        store::save(&dir, &task).unwrap();
+        workspace
+    }
+
+    fn engine() -> SimulatedSpeech {
+        SimulatedSpeech::new(vec![
+            (
+                "source-1".into(),
+                simulated_transcript("Welcome to the demo. The bunny wakes up.", 500, 4500),
+            ),
+            (
+                "source-2".into(),
+                simulated_transcript("A second speaker answers.", 1000, 3000),
+            ),
+            (
+                "source-3".into(),
+                simulated_transcript("Never used.", 0, 1000),
+            ),
+        ])
+    }
+
+    #[test]
+    fn transcripts_are_content_addressed_journaled_and_verified_on_read() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = fixture(root.path(), &[true, true]);
+        let engine = engine();
+        let task = workspace
+            .transcribe(&engine, &CancelToken::default())
+            .unwrap();
+        assert_eq!(
+            task.status,
+            TaskStatus::Created,
+            "status returns to its prior stage"
+        );
+        let journal = task.transcription.as_ref().unwrap();
+        assert_eq!(journal.engine.backend, transcript::SIMULATED_BACKEND);
+        assert_eq!(journal.records.len(), 2);
+        for record in &journal.records {
+            let digest = record.sha256.as_ref().unwrap();
+            assert_eq!(
+                record.path.as_ref().unwrap(),
+                &transcript::transcript_path(workspace.task_dir(), &record.source_id, digest)
+            );
+            assert_eq!(
+                &media::hash_file(record.path.as_ref().unwrap()).unwrap(),
+                digest
+            );
+            assert_eq!(record.granularity, Some(TimestampGranularity::Word));
+        }
+        let transcripts = Workspace::read_transcripts(workspace.task_dir()).unwrap();
+        assert_eq!(transcripts[0].quote(0, 4).unwrap(), "Welcome to the demo.");
+        assert_eq!(transcripts[0].segments.len(), 2);
+        assert_eq!(transcripts[1].source_id, "source-2");
+        assert!(task.history.iter().any(|e| e.kind == "transcript_complete"
+            && e.detail.contains("no audio or transcript text was sent")));
+        // Idempotent: a second run reuses both verified files.
+        workspace
+            .transcribe(&engine, &CancelToken::default())
+            .unwrap();
+        assert_eq!(engine.calls(), 2);
+        // Reopening validates the journal structurally.
+        Workspace::open(workspace.task_dir())
+            .unwrap()
+            .load()
+            .unwrap();
+    }
+
+    #[test]
+    fn cancellation_keeps_completed_sources_and_resume_finishes_only_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = fixture(root.path(), &[true, true, true]);
+        let cancel = CancelToken::default();
+        let mut first = engine();
+        first.cancel_after = Some((2, cancel.clone()));
+        let error = workspace.transcribe(&first, &cancel).unwrap_err();
+        assert!(matches!(error, AgentError::Cancelled));
+        let saved = Workspace::snapshot(workspace.task_dir()).unwrap();
+        assert_eq!(saved.status, TaskStatus::Cancelled);
+        let records = &saved.transcription.as_ref().unwrap().records;
+        assert_eq!(
+            records.len(),
+            1,
+            "the source finished before cancel is retained"
+        );
+        assert_eq!(records[0].source_id, "source-1");
+        let second = engine();
+        let task = workspace
+            .transcribe(&second, &CancelToken::default())
+            .unwrap();
+        assert_eq!(
+            second.calls(),
+            2,
+            "only sources 2 and 3 are transcribed again"
+        );
+        assert_eq!(task.transcription.unwrap().records.len(), 3);
+    }
+
+    #[test]
+    fn interrupted_publication_is_adopted_without_a_second_transcription() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = fixture(root.path(), &[true]);
+        let engine = engine();
+        workspace
+            .transcribe(&engine, &CancelToken::default())
+            .unwrap();
+        // Simulate a crash after the no-clobber link but before the journal save.
+        let mut task = store::read(workspace.task_dir()).unwrap();
+        task.transcription.as_mut().unwrap().records.clear();
+        store::save(workspace.task_dir(), &task).unwrap();
+        let task = workspace
+            .transcribe(&engine, &CancelToken::default())
+            .unwrap();
+        assert_eq!(engine.calls(), 1);
+        assert_eq!(task.transcription.unwrap().records.len(), 1);
+        assert!(task
+            .history
+            .iter()
+            .any(|e| e.kind == "transcript_recovered"));
+    }
+
+    #[test]
+    fn tampered_or_missing_transcripts_are_never_read_and_are_redone() {
+        for case in ["modified", "missing"] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = fixture(root.path(), &[true]);
+            let engine = engine();
+            let task = workspace
+                .transcribe(&engine, &CancelToken::default())
+                .unwrap();
+            let path = task.transcription.unwrap().records[0].path.clone().unwrap();
+            if case == "modified" {
+                let text = fs::read_to_string(&path).unwrap().replace("bunny", "puppy");
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, text).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            assert!(
+                Workspace::read_transcripts(workspace.task_dir()).is_err(),
+                "{case}"
+            );
+            let task = workspace
+                .transcribe(&engine, &CancelToken::default())
+                .unwrap();
+            assert_eq!(engine.calls(), 2, "{case}");
+            assert!(
+                task.history
+                    .iter()
+                    .any(|e| e.kind == "transcript_invalidated"),
+                "{case}"
+            );
+            assert!(
+                Workspace::read_transcripts(workspace.task_dir()).unwrap()[0]
+                    .text()
+                    .contains("bunny")
+            );
+        }
+    }
+
+    #[test]
+    fn sources_without_audio_are_recorded_and_engine_changes_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = fixture(root.path(), &[false, true]);
+        let task = workspace
+            .transcribe(&engine(), &CancelToken::default())
+            .unwrap();
+        let records = task.transcription.unwrap().records;
+        assert_eq!(records[0].status, TranscriptStatus::NoAudio);
+        assert_eq!(records[1].status, TranscriptStatus::Complete);
+        assert_eq!(
+            Workspace::read_transcripts(workspace.task_dir())
+                .unwrap()
+                .len(),
+            1
+        );
+        let other = engine().with_model_id("other-model");
+        let error = workspace
+            .transcribe(&other, &CancelToken::default())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("same engine and model"),
+            "{error}"
+        );
+        assert_eq!(other.calls(), 0);
+    }
+
+    #[test]
+    fn forged_journal_paths_and_foreign_transcripts_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = fixture(root.path(), &[true, true]);
+        workspace
+            .transcribe(&engine(), &CancelToken::default())
+            .unwrap();
+        let good = store::read(workspace.task_dir()).unwrap();
+        // A journal path outside the task's transcripts directory is rejected.
+        let mut task = good.clone();
+        task.transcription.as_mut().unwrap().records[0].path =
+            Some(root.path().join("elsewhere.json"));
+        store::save(workspace.task_dir(), &task).unwrap();
+        assert!(store::read(workspace.task_dir()).is_err());
+        // Swapping two sources' records is caught by the source binding.
+        let mut task = good.clone();
+        let records = &mut task.transcription.as_mut().unwrap().records;
+        let (a, b) = (records[0].clone(), records[1].clone());
+        records[0].path = b.path.clone();
+        records[0].sha256 = b.sha256.clone();
+        records[1].path = a.path;
+        records[1].sha256 = a.sha256;
+        store::save(workspace.task_dir(), &task).unwrap();
+        assert!(Workspace::read_transcripts(workspace.task_dir()).is_err());
+        // A record bound to an old source hash is rejected on load.
+        let mut task = good;
+        task.transcription.as_mut().unwrap().records[0].source_sha256 = "b".repeat(64);
+        store::save(workspace.task_dir(), &task).unwrap();
+        assert!(store::read(workspace.task_dir()).is_err());
+    }
+
+    #[test]
+    fn consent_now_names_transcript_text_and_revocation_clears_it() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = fixture(root.path(), &[true]);
+        let task = workspace.set_consent(true).unwrap();
+        assert!(task.cloud_consent && task.consent_covers_transcript);
+        assert!(task
+            .history
+            .last()
+            .unwrap()
+            .detail
+            .contains("local speech transcripts"));
+        let task = workspace.set_consent(false).unwrap();
+        assert!(!task.cloud_consent && !task.consent_covers_transcript);
+        // A task saved before this field existed loads as frame-only consent.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(workspace.task_dir().join("task.json")).unwrap())
+                .unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("consent_covers_transcript");
+        value.as_object_mut().unwrap().remove("transcription");
+        value["cloud_consent"] = serde_json::json!(true);
+        fs::write(
+            workspace.task_dir().join("task.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        let legacy = store::read(workspace.task_dir()).unwrap();
+        assert!(
+            legacy.cloud_consent
+                && !legacy.consent_covers_transcript
+                && legacy.transcription.is_none()
+        );
     }
 }

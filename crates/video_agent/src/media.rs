@@ -81,6 +81,19 @@ fn run_capture(
     run_capture_traced(command, cancel, timeout, None).map(|(stdout, stderr, _)| (stdout, stderr))
 }
 
+const FFMPEG_HINT: &str = "install FFmpeg and ffprobe";
+
+/// The same bounded, reaped child execution for a non-FFmpeg local tool.
+pub(crate) fn run_tool(
+    command: &mut Command,
+    cancel: &CancelToken,
+    timeout: Duration,
+    install_hint: &str,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    run_capture_hinted(command, cancel, timeout, None, install_hint)
+        .map(|(stdout, stderr, _)| (stdout, stderr))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ProcessSpan {
     pub pid: u32,
@@ -94,6 +107,16 @@ fn run_capture_traced(
     timeout: Duration,
     trace: Option<&Mutex<Option<ProcessSpan>>>,
 ) -> Result<(Vec<u8>, Vec<u8>, ProcessSpan)> {
+    run_capture_hinted(command, cancel, timeout, trace, FFMPEG_HINT)
+}
+
+fn run_capture_hinted(
+    command: &mut Command,
+    cancel: &CancelToken,
+    timeout: Duration,
+    trace: Option<&Mutex<Option<ProcessSpan>>>,
+    install_hint: &str,
+) -> Result<(Vec<u8>, Vec<u8>, ProcessSpan)> {
     cancel.check()?;
     if timeout.is_zero() {
         return Err(AgentError::TimedOut);
@@ -104,9 +127,7 @@ fn run_capture_traced(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
-            AgentError::Invalid(format!(
-                "Cannot start media tool (install FFmpeg and ffprobe): {e}"
-            ))
+            AgentError::Invalid(format!("Cannot start local tool ({install_hint}): {e}"))
         })?;
     let process_started = Instant::now();
     let pid = child.id();
@@ -151,7 +172,7 @@ fn run_capture_traced(
     let status = result?;
     if !status.success() {
         return Err(AgentError::Invalid(format!(
-            "Media tool failed: {}",
+            "Local tool failed: {}",
             String::from_utf8_lossy(&error)
         )));
     }
@@ -318,6 +339,52 @@ fn decoded_timestamp_ms(log: &[u8]) -> Result<u64> {
     Err(AgentError::Invalid(
         "Frame did not report a valid integer PTS and rational source timebase".into(),
     ))
+}
+
+/// Decodes only the first audio stream to 16 kHz mono PCM WAV for local
+/// speech recognition. Video is never decoded; nothing leaves the machine.
+pub(crate) fn speech_audio(
+    input: &Path,
+    output: &Path,
+    cancel: &CancelToken,
+    timeout: Duration,
+) -> Result<()> {
+    run(
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-n"])
+            .args([
+                "-protocol_whitelist",
+                "file,pipe",
+                "-format_whitelist",
+                "mov,matroska,webm,avi,mpeg,mpegts,asf,flv,ogg",
+            ])
+            .arg("-i")
+            .arg(input)
+            .args([
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                "-threads",
+                "1",
+                "-f",
+                "wav",
+            ])
+            .arg(output),
+        cancel,
+        timeout,
+    )?;
+    if !output.is_file() || output.metadata()?.len() <= 44 {
+        return Err(AgentError::Invalid(
+            "Audio extraction produced no samples".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn shard(

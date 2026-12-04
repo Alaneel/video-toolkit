@@ -196,7 +196,7 @@ cargo build --locked --release
 ./target/release/video-toolkit agent
 ```
 
-Choose local footage, describe the desired cut and generate a storyboard. The **Manual workflow — no AI** path lets you explore editing and export without credentials. For model proposals, configure a private local API key and explicitly consent to sharing the sampled frames. Never put a key in this repository or a task file.
+Choose local footage, describe the desired cut and generate a storyboard. Optionally transcribe speech locally with whisper.cpp (`brew install whisper-cpp`); each model is downloaded only after you consent to its exact size, and its checksum is verified. The **Manual workflow — no AI** path lets you explore editing and export without credentials. For model proposals, configure a private local API key and explicitly consent to sharing the sampled frames. Never put a key in this repository or a task file.
 
 [Setup, credentials and platform requirements](docs/video-agent.md#run-the-desktop-application) · [Cloud-data boundary](docs/video-agent.md#use-the-native-workflow)
 
@@ -217,6 +217,7 @@ Local footage → Timestamped frames → Draft clip plan → Human review → Ve
                     └─ Bounded follow-up ┘          Approve exact revision
 ```
 
+- **Hear what is said, locally.** An optional whisper.cpp stage writes a word-timestamped transcript for each audio-bearing source. It runs on your machine, is checksum-bound to its model and source, and resumes or cancels like every other stage.
 - **Observe what is there.** The storyboard records actual decoded timestamps and image identities. Only consented JPEG samples and bounded task metadata go to OpenAI; source video, audio and local paths stay local.
 - **Keep the model's authority small.** Planning can request an interval observation or propose clips; optional preview review can suggest an evidenced revision. Neither can approve a plan, export media, select filesystem paths or execute shell commands.
 - **Make the cut yours.** Play source intervals, trim, delete, reorder or add human-selected clips. Approval is tied to the saved plan's digest; an edit requires fresh approval.
@@ -229,6 +230,7 @@ Sparse frames do not establish unseen events or audio understanding. This is a b
 | Concern | Concrete design | Start here |
 | --- | --- | --- |
 | Model-to-action boundary | Two planning tools and one separate preview-review tool; deterministic validation; human-only adoption and export approval | [Vision backend](crates/video_agent/src/vision.rs) · [Review contract](crates/video_agent/src/review.rs) |
+| Local speech signal | Fixed `whisper-cli` invocation, consented and checksum-pinned model downloads, content-addressed resumable transcripts | [Transcript stage](crates/video_agent/src/transcript.rs) · [Speech guide](docs/video-agent.md#local-speech-transcription-optional) |
 | Recoverable execution | Atomic task state, process locks, write-ahead records and verified shard reuse | [Store](crates/video_agent/src/store.rs) · [Execution](crates/video_agent/src/execution.rs) |
 | Bounded local work | 1–4 frame-extraction workers, shared batch deadline and conservative interrupted-work accounting | [Batch coordinator](crates/video_agent/src/batch.rs) · [Budget semantics](docs/video-agent.md#state-cancellation-and-recovery) |
 | Preview-driven revisions | Real rendered observations, typed model reviews, evidenced revisions and resumable bounded rounds; separate human adoption and approval | [Feedback guide](docs/video-agent-feedback.md) · [Orchestrator](crates/video_agent/src/smart_feedback.rs) |

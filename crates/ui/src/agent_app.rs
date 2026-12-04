@@ -6,11 +6,16 @@ use eframe::egui::{self, RichText};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use video_agent::transcript::{
+    self, ModelSpec, ModelState, TimestampGranularity, TranscriptStatus,
+};
 use video_agent::{
-    AudioPolicy, CancelToken, Clip, EditPlan, Limits, OpenAiVision, Task, TaskStatus,
-    VisionProvider, Workspace,
+    AudioPolicy, CancelToken, Clip, EditPlan, Limits, OpenAiVision, Task, TaskStatus, Transcript,
+    VisionProvider, WhisperCli, Workspace,
 };
 
 use crate::theme::{self, Icon, Tone};
@@ -32,6 +37,7 @@ enum JobResult {
         task: Box<Task>,
     },
     Player(Child, String),
+    ModelReady(String),
     SmartFeedback {
         path: PathBuf,
         task: Box<Task>,
@@ -82,6 +88,13 @@ pub struct VideoAgentApp {
     smart_upload_consent: bool,
     smart_report: Option<video_agent::smart_feedback::SmartReport>,
     capture: Option<crate::capture::Capture>,
+    speech_model: &'static str,
+    speech_language: String,
+    download_consent: bool,
+    download_progress: Arc<AtomicU64>,
+    whisper_found: bool,
+    transcripts: Vec<Transcript>,
+    transcript_error: Option<String>,
 }
 
 impl VideoAgentApp {
@@ -116,6 +129,13 @@ impl VideoAgentApp {
             smart_upload_consent: false,
             smart_report: None,
             capture: crate::capture::Capture::from_env(),
+            speech_model: transcript::DEFAULT_MODEL_ID,
+            speech_language: "auto".into(),
+            download_consent: false,
+            download_progress: Arc::new(AtomicU64::new(0)),
+            whisper_found: false,
+            transcripts: Vec::new(),
+            transcript_error: None,
         };
         app.refresh_provider();
         if let Some(path) = workspace {
@@ -223,7 +243,25 @@ impl VideoAgentApp {
             Page::Observe
         };
         self.notice = format!("Task {} · {}", task.id, task_status_label(&task));
+        self.load_transcripts(&task);
         self.task = Some(task);
+    }
+
+    /// Small content-addressed files; read here so the panel never re-reads per frame.
+    fn load_transcripts(&mut self, task: &Task) {
+        if let Some(engine) = task.transcription.as_ref().map(|t| &t.engine) {
+            if let Ok(spec) = ModelSpec::find(&engine.model_id) {
+                self.speech_model = spec.id;
+            }
+            self.speech_language = engine.language.clone();
+        }
+        let (transcripts, error) = match self.task_dir.as_deref().map(Workspace::read_transcripts) {
+            Some(Ok(transcripts)) => (transcripts, None),
+            Some(Err(error)) => (Vec::new(), Some(error.to_string())),
+            None => (Vec::new(), None),
+        };
+        self.transcripts = transcripts;
+        self.transcript_error = error;
     }
 
     fn poll_job(&mut self, ctx: &egui::Context) {
@@ -257,6 +295,10 @@ impl VideoAgentApp {
                     self.player = Some(child);
                     self.notice = message;
                 }
+                JobResult::ModelReady(message) => {
+                    self.download_consent = false;
+                    self.notice = message;
+                }
                 JobResult::SmartFeedback {
                     path,
                     task,
@@ -284,6 +326,7 @@ impl VideoAgentApp {
                         if !self.dirty {
                             self.draft = task.plan.clone();
                         }
+                        self.load_transcripts(&task);
                         self.task = Some(*task);
                     }
                 }
@@ -317,6 +360,7 @@ impl VideoAgentApp {
     }
 
     fn refresh_provider(&mut self) {
+        self.whisper_found = transcript::find_whisper_cli().is_ok();
         match OpenAiVision::from_env(&self.limits) {
             Ok(provider) => {
                 self.provider_ready = provider.ready();
@@ -972,6 +1016,240 @@ impl VideoAgentApp {
         }
     }
 
+    fn speech_panel(&mut self, ui: &mut egui::Ui, task: &Task) {
+        card(ui, |ui| {
+            ui.label(
+                RichText::new("Speech transcript · local")
+                    .strong()
+                    .color(theme::accent()),
+            );
+            ui.label("Speech is recognized on this computer by whisper.cpp. Audio is never uploaded. Transcript text reaches the vision model only if you grant the cloud consent below, whose wording names it.");
+            let locked = task.transcription.is_some();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Model");
+                let current = ModelSpec::find(self.speech_model).ok();
+                ui.add_enabled_ui(!locked && self.job.is_none(), |ui| {
+                    egui::ComboBox::from_id_source("agent_speech_model")
+                        .selected_text(current.map_or("unknown".into(), |m| {
+                            format!("{} · {}", m.id, m.size_label())
+                        }))
+                        .show_ui(ui, |ui| {
+                            for model in transcript::MODELS {
+                                let present = transcript::model_state(model) == ModelState::Present;
+                                let label = format!(
+                                    "{} · {} · {}{}",
+                                    model.id,
+                                    model.language_label(),
+                                    model.size_label(),
+                                    if present { " · downloaded" } else { "" }
+                                );
+                                if ui
+                                    .selectable_value(&mut self.speech_model, model.id, label)
+                                    .changed()
+                                {
+                                    self.download_consent = false;
+                                }
+                            }
+                        });
+                });
+                if current.is_some_and(|m| !m.english_only) {
+                    ui.label("Language");
+                    ui.add_enabled(
+                        !locked,
+                        egui::TextEdit::singleline(&mut self.speech_language).desired_width(48.0),
+                    );
+                }
+                if locked {
+                    ui.label(
+                        RichText::new("Fixed for this task so every source uses the same engine.")
+                            .small()
+                            .color(theme::muted()),
+                    );
+                }
+            });
+            let Ok(spec) = ModelSpec::find(self.speech_model) else {
+                return;
+            };
+            let state = transcript::model_state(spec);
+            match state {
+                ModelState::Present => {}
+                ModelState::Unexpected => {
+                    ui.label(RichText::new(format!("A file with an unexpected size is at the {} model location. It is not used or replaced; remove it to download again.", spec.id)).color(theme::danger()));
+                }
+                ModelState::Missing => {
+                    let downloading = self
+                        .job
+                        .as_ref()
+                        .is_some_and(|job| job.label.starts_with("Downloading"));
+                    ui.add_enabled(
+                        self.job.is_none(),
+                        theme::Checkbox::new(
+                            &mut self.download_consent,
+                            format!(
+                                "Download {} ({}, {} bytes) from huggingface.co, check its SHA-256 and keep it in this app's data folder.",
+                                spec.file_name,
+                                spec.size_label(),
+                                spec.size_bytes
+                            ),
+                        ),
+                    );
+                    if downloading {
+                        let done = self.download_progress.load(Ordering::Relaxed);
+                        ui.add(
+                            egui::ProgressBar::new(done as f32 / spec.size_bytes as f32)
+                                .text(format!("{:.1} / {}", done as f64 / 1e6, spec.size_label())),
+                        );
+                    }
+                    if ui
+                        .add_enabled(
+                            self.job.is_none() && self.download_consent,
+                            egui::Button::new(format!("Download {} model", spec.id)),
+                        )
+                        .clicked()
+                    {
+                        let progress = self.download_progress.clone();
+                        progress.store(0, Ordering::Relaxed);
+                        let consent = transcript::DownloadConsent::for_model(spec);
+                        self.start_job(
+                            &format!("Downloading speech model {}", spec.id),
+                            move |cancel| {
+                                let path = transcript::download_model(
+                                    spec,
+                                    &consent,
+                                    &cancel,
+                                    &|done, _| {
+                                        progress.store(done, Ordering::Relaxed);
+                                    },
+                                )
+                                .map_err(|e| e.to_string())?;
+                                Ok(JobResult::ModelReady(format!(
+                                    "Speech model {} downloaded and SHA-256 verified: {}",
+                                    spec.id,
+                                    theme::display_path(&path)
+                                )))
+                            },
+                        );
+                    }
+                }
+            }
+            if !self.whisper_found {
+                ui.label(RichText::new("whisper-cli was not found. Install whisper.cpp (for example `brew install whisper-cpp`) or set VIDEO_AGENT_WHISPER_CLI to its absolute path, then reload.").color(theme::warning()));
+            }
+            let audio_sources = task.assets.iter().filter(|a| a.has_audio).count();
+            let done = task.transcription.as_ref().map_or(0, |t| t.records.len());
+            let complete = done == task.assets.len();
+            let enabled = self.can_run_task()
+                && self.whisper_found
+                && state == ModelState::Present
+                && task.status != TaskStatus::Stale
+                && !complete;
+            let label = if done == 0 {
+                "Transcribe speech locally".to_string()
+            } else if complete {
+                "Transcripts complete".to_string()
+            } else {
+                format!(
+                    "Resume transcription ({done}/{} sources done)",
+                    task.assets.len()
+                )
+            };
+            ui.horizontal(|ui| {
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    let model = spec.id;
+                    let language = self.speech_language.clone();
+                    self.workspace_job(
+                        "Transcribing speech locally (whisper.cpp)",
+                        move |workspace, cancel| {
+                            let engine = WhisperCli::locate(model, Some(&language), &cancel)?;
+                            workspace.transcribe(&engine, &cancel)
+                        },
+                    );
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{audio_sources} of {} source(s) have audio",
+                        task.assets.len()
+                    ))
+                    .small()
+                    .color(theme::muted()),
+                );
+            });
+            if let Some(error) = &self.transcript_error {
+                ui.label(
+                    RichText::new(format!(
+                        "Saved transcript failed verification and is not used: {error}"
+                    ))
+                    .color(theme::danger()),
+                );
+            }
+            for record in task.transcription.iter().flat_map(|t| &t.records) {
+                let name = task
+                    .assets
+                    .iter()
+                    .find(|a| a.id == record.source_id)
+                    .map_or(record.source_id.clone(), |a| file_name(&a.path));
+                let detail = match record.status {
+                    TranscriptStatus::NoAudio => "no audio stream".to_string(),
+                    TranscriptStatus::Complete => format!(
+                        "{} word unit(s) · {} timing",
+                        record.word_count,
+                        match record.granularity {
+                            Some(TimestampGranularity::Word) => "word-level",
+                            _ => "segment-level",
+                        }
+                    ),
+                };
+                ui.label(RichText::new(format!("{name} · {detail}")).small().strong());
+            }
+            if let Some(engine) = task.transcription.as_ref().map(|t| &t.engine) {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {} · model {} · language {}",
+                        engine.backend,
+                        engine.version.as_deref().unwrap_or(""),
+                        engine.model_id,
+                        engine.language
+                    ))
+                    .small()
+                    .color(theme::muted()),
+                );
+            }
+            for transcript in &self.transcripts {
+                let name = task
+                    .assets
+                    .iter()
+                    .find(|a| a.id == transcript.source_id)
+                    .map_or(transcript.source_id.clone(), |a| file_name(&a.path));
+                egui::CollapsingHeader::new(format!("Transcript · {name}"))
+                    .id_source(("agent_transcript", &transcript.source_id))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .id_source(("agent_transcript_scroll", &transcript.source_id))
+                            .show(ui, |ui| {
+                                for segment in &transcript.segments {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(timecode(segment.start_ms))
+                                                .small()
+                                                .monospace()
+                                                .color(theme::muted()),
+                                        );
+                                        ui.label(&segment.text);
+                                    });
+                                }
+                                if transcript.segments.is_empty() {
+                                    ui.label(
+                                        RichText::new("No speech was recognized.")
+                                            .color(theme::muted()),
+                                    );
+                                }
+                            });
+                    });
+            }
+        });
+    }
+
     fn observe_page(&mut self, ui: &mut egui::Ui) {
         let Some(task) = self.task.clone() else {
             return;
@@ -1000,19 +1278,24 @@ impl VideoAgentApp {
             ));
         });
         ui.add_space(8.0);
+        self.speech_panel(ui, &task);
+        ui.add_space(8.0);
         card(ui, |ui| {
             ui.label(
                 RichText::new("Cloud boundary")
                     .strong()
                     .color(theme::accent()),
             );
-            ui.label("OpenAI receives your request, opaque source IDs, source durations, sample timestamps and the sampled JPEG images. It may request additional samples within this task's frame and call caps. Original video files, source audio and local paths are not uploaded.");
+            ui.label("OpenAI receives your request, opaque source IDs, source durations, sample timestamps, the sampled JPEG images and, once transcribed, the text and word timestamps of this task's local speech transcripts. It may request additional samples within this task's frame and call caps. Original video files, source audio and local paths are not uploaded.");
+            if task.cloud_consent && !task.consent_covers_transcript {
+                ui.label(RichText::new("Your saved consent predates transcript sharing and covers frames only. Untick and tick again to include transcript text.").small().color(theme::warning()));
+            }
             let changed = ui
                 .add_enabled(
                     self.can_run_task(),
                     theme::Checkbox::new(
                         &mut self.consent,
-                        "I am allowed to share these sampled images and this request with OpenAI.",
+                        "I am allowed to share these sampled images, this task's transcript text and this request with OpenAI.",
                     ),
                 )
                 .changed();
@@ -2196,6 +2479,7 @@ fn status_label(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Created => "Sources inspected",
         TaskStatus::Sampling => "Sampling in progress",
+        TaskStatus::Transcribing => "Local transcription in progress / resumable",
         TaskStatus::AwaitingConsent => "Ready for observation / consent",
         TaskStatus::Analyzing => "Model observation in progress",
         TaskStatus::Review => "Awaiting human review",
@@ -2362,6 +2646,8 @@ mod tests {
             limits: Limits::default(),
             usage: video_agent::Usage::default(),
             cloud_consent: false,
+            consent_covers_transcript: false,
+            transcription: None,
             export: None,
             shards: Vec::new(),
             history: Vec::new(),

@@ -47,10 +47,37 @@ Prompt `video-agent-vision-v4` explicitly supplies per-clip and total duration b
 
 All locally observed frames stay in the task, but each new model request uses at most **16 images**. When there are more, a deterministic, semantic-free policy allocates slots across sources with observations and selects evenly spaced actual timestamps, including each source's endpoints. Smaller sets retain their original order. This bounds repeated context without lowering the image allowance or enlarging the task's token/cost budget. The per-call `sample_ids` record identifies the actual subset; saved but unsent frames cannot support that call's proposal. This is not a memory of an unseen image or complete-video understanding.
 
+## Local speech transcription (optional)
+
+The Agent can hear what is said, not only see sampled frames. Transcription runs **on this computer** with [whisper.cpp](https://github.com/ggml-org/whisper.cpp)'s `whisper-cli`; audio is never uploaded. Install it separately, like FFmpeg (`brew install whisper-cpp` on macOS), or set `VIDEO_AGENT_WHISPER_CLI` to an absolute path. It is an external, separately licensed (MIT) tool and is not bundled.
+
+**Model files are never bundled.** The desktop **Speech transcript · local** card and `agent-task models` list the supported ggml models with their exact byte sizes. A model is downloaded only after you tick a consent box that names that model's file, decimal size and byte count, or pass the exact byte count on the command line:
+
+```sh
+./target/release/video-toolkit agent-task models
+./target/release/video-toolkit agent-task download-model --model base.en --accept-download-bytes 147964211
+./target/release/video-toolkit agent-task transcribe /path/to/task --model base.en
+./target/release/video-toolkit agent-task transcript /path/to/task
+```
+
+| Model | Languages | Size |
+| --- | --- | --- |
+| `tiny.en` / `tiny` | English / multilingual | 77.7 MB |
+| `base.en` (default) / `base` | English / multilingual | 148.0 MB |
+| `small.en` / `small` | English / multilingual | 487.6 MB |
+
+Downloads come only from `huggingface.co/ggerganov/whisper.cpp` at the pinned commit `5359861c739e955e79d9a303bcbc70fb988958b1`, over verified TLS, with redirects limited to Hugging Face hosts. The size and SHA-256 are checked while streaming, before a no-clobber publication into the application data directory (`~/Library/Application Support/Video Toolkit/models/whisper` on macOS, `%LOCALAPPDATA%\Video Toolkit\models\whisper` on Windows, `$XDG_DATA_HOME/video-toolkit/models/whisper` elsewhere; `VIDEO_AGENT_MODEL_DIR` overrides it). A small provenance file records the URL, revision, digest and consent. A file of the wrong size is never used or replaced. Every transcription re-verifies the model and `whisper-cli` binary digests first.
+
+The stage extracts each audio-bearing source's first audio stream to 16 kHz mono PCM with FFmpeg, then runs a fixed `whisper-cli -ojf` command with no shell and no model-chosen arguments. Word timestamps come from whisper.cpp's token timestamps: adjacent sub-word tokens are merged into words, and scripts written without spaces keep one unit per token. If a build reports no token timestamps, the transcript falls back to one citable unit per segment and is labelled segment-level. Times are clamped to the source and normalized to be monotonic. Token timestamps are whisper.cpp's heuristic alignment, typically accurate to a few hundred milliseconds, not a forced alignment. English-only models always use `en`; multilingual models take `auto` or a two- or three-letter language code.
+
+Transcripts are content-addressed task files, `transcripts/<source-id>-<sha256>.json`, published without overwriting. Each record in `task.json` binds a file to its digest, source hash, engine and model. Every read checks the digest, the source and engine binding and the transcript's structure. The stage uses the same execution clock, process timeouts and cancellation as sampling. Cancel kills the running child; finished sources stay recorded and are skipped on resume. A transcript published just before an interruption is verified and adopted instead of being recognized again. A missing or altered file is dropped from the journal and transcribed again; an altered file at its own content address is moved aside, not overwritten. A task keeps one engine and model; to use another, create a new task. Sources without audio are recorded as such. The limit is four hours per source, within the task's process timeout (default 120 seconds, adjustable per task).
+
+**Cloud boundary.** Transcript text and word timestamps go to the vision model only under the same explicit cloud consent that covers frames, and only if that consent was granted under the current wording, which names transcript text. A task consented before this wording existed is treated as frame-only until you grant consent again. This build records and displays transcripts locally; transcript-aware planning, where proposed clips cite exact word spans, is the next stage of this work.
+
 ## Use the native workflow
 
 1. **Sources & intent:** choose one local video initially, or up to three with the default limit. Choose an independent task-parent directory outside the repository. Enter the desired visual content, approximate duration and budgets. Create a task to probe streams and fingerprint the original without modifying it.
-2. **Observed frames:** generate the local timestamped storyboard. Review what was actually sampled. Grant explicit consent only for footage you may send to OpenAI; this includes bounded follow-up JPEG observations, intent, source IDs, timestamps and dimensions. No original paths, source video or audio are included in the model request. Intent and images can still contain sensitive information.
+2. **Observed frames:** generate the local timestamped storyboard and, optionally, a local speech transcript. Review what was actually sampled. Grant explicit consent only for footage you may send to OpenAI; this includes bounded follow-up JPEG observations, intent, source IDs, timestamps, dimensions and the text of this task's local transcripts with their word timestamps. No original paths, source video or audio are included in the model request. Intent, images and transcript text can still contain sensitive information.
 3. **Ask the vision model:** the real backend can request a bounded interval observation or propose evidence-linked clips. The interface records reasons and uncertainty, requested and returned model IDs, prompt version, sample identities, usage and failure states. It does not claim complete-video or audio understanding. A missing key disables this action; an HTTP/schema/budget error is shown, not replaced by fabricated candidates.
 4. **Human review:** play each clip as it will export (framing, captions and audio), inspect additional local frames, change in/out points, reject clips, change order, or add explicitly human-selected intervals. Save edits, then confirm that exact saved plan. A dirty or subsequently changed plan is not exportable under an old confirmation.
 5. **Result:** export the confirmed plan. Open/play the completed file and use re-check to verify it again. Success requires expected streams/duration and a full decode, not merely a zero exit code or a file on disk.
@@ -78,7 +105,7 @@ Inputs must be ordinary local media files, not network URLs or playlists. The mo
 
 ## State, cancellation and recovery
 
-Each task stores `task.json`, `execution-ledger.json`, `frames/`, `shards/` and `exports/`. Optional feedback adds `previews/`, `preview-trajectory.json`, `feedback-runs/`, `feedback-frames/` and a small head pointer. State includes source SHA256/size/mtime, samples and hashes, consent, model decisions and usage, plan revisions, human provenance, approval digest and export verification. Keep this directory private: it contains source paths, intent, images and records even though it contains no API key.
+Each task stores `task.json`, `execution-ledger.json`, `frames/`, `transcripts/`, `shards/` and `exports/`. Optional feedback adds `previews/`, `preview-trajectory.json`, `feedback-runs/`, `feedback-frames/` and a small head pointer. State includes source SHA256/size/mtime, samples and hashes, transcript digests and engine identity, consent, model decisions and usage, plan revisions, human provenance, approval digest and export verification. Keep this directory private: it contains source paths, intent, images and records even though it contains no API key.
 
 Task writes are atomic and process-locked. Frame/shard publication is journaled before a no-clobber filesystem operation. Reopening validates inputs and reuses completed stages/shards; a changed or missing source makes the task stale and revokes approval and cloud consent. A changed plan needs a fresh confirmation. An already verified export for that plan is rechecked and reused, not duplicated.
 
@@ -109,6 +136,8 @@ cargo test --locked --workspace
 cargo test --locked -p video_agent -- --ignored --test-threads=1 --nocapture
 python3 -m unittest discover -s evals/video-agent -p 'test_*.py' -v
 ```
+
+The ignored `real_whisper_transcribes_synthesized_speech_with_word_timestamps` test needs `whisper-cli`, an already downloaded model (`VIDEO_AGENT_TEST_SPEECH_MODEL`, default `base.en`) and macOS `say`. It never downloads a model. CI skips it because its runners have no whisper.cpp. Ordinary tests cover transcript storage, resume, cancellation, tamper handling and the whisper JSON parser with a labelled simulated engine.
 
 Scripted providers are labeled simulations. The public-material harness, frozen tasks, interval baseline and human rubric are in [the evaluation guide](../evals/video-agent/README.md). Legal source and attribution are documented there and in [the materials notes](video-agent-materials.md).
 

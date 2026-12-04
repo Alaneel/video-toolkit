@@ -49,10 +49,12 @@ jobs:
         # files, which --sandbox requires. Ubuntu's pandoc reads them from disk and fails.
         # This PDF case includes HEIC and requires ImageMagick 7. It runs
         # explicitly on macOS rather than using Ubuntu's ImageMagick 6.
+        # real_whisper needs whisper.cpp and a consented, downloaded model; run it locally.
         run: >-
           cargo test --locked --workspace --tests -- --ignored --nocapture
           --test-threads=1 --skip imagemagick
           --skip pdf_operations_preserve_page_selection_structure_and_validate_real_outputs
+          --skip real_whisper
 
   test-platforms:
     name: Test (${{ matrix.os }})
