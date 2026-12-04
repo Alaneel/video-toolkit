@@ -1965,8 +1965,15 @@ pub(crate) fn transcripts_of(task: &Task) -> Result<Vec<Transcript>> {
 
 struct FileSync;
 impl FileSync {
+    /// Flushes a file this task just wrote. Windows' `FlushFileBuffers` needs
+    /// a handle with write access, so a read-only handle fails there with
+    /// "Access is denied"; opening for write neither truncates nor changes it.
     fn sync(path: &Path) -> Result<()> {
-        fs::File::open(path)?.sync_all()?;
+        #[cfg(windows)]
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        #[cfg(not(windows))]
+        let file = fs::File::open(path)?;
+        file.sync_all()?;
         Ok(())
     }
 }
