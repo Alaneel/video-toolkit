@@ -401,6 +401,7 @@ mod tests {
                 uncertainty: "fixture only".into(),
                 evidence_ids: vec![],
                 human_modified: true,
+                citation: None,
             }],
             summary: "Fixture".into(),
             audio_policy: AudioPolicy::Mute,

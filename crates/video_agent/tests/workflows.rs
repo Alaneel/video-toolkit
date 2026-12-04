@@ -145,6 +145,7 @@ impl VisionProvider for Simulated {
                 status: "received".into(),
                 decision: Some(decision),
                 error: None,
+                transcripts: vec![],
             },
         })
     }
@@ -159,6 +160,7 @@ fn proposal(sample: &Sample) -> VisionDecision {
             reason: "Synthetic test pattern visible in the submitted sample".into(),
             uncertainty: "Only one sampled frame, not a complete event".into(),
             evidence_ids: vec![sample.id.clone()],
+            transcript_citation: None,
         }],
         summary: "SIMULATED workflow test, no semantic-quality evidence".into(),
     }
@@ -380,6 +382,7 @@ fn simulated_observe_propose_consent_provenance_and_budget() {
             reason: "Unsupported source interval".into(),
             uncertainty: "Unknown".into(),
             evidence_ids: vec!["source-1-3500".into()],
+            transcript_citation: None,
         }],
         summary: "invalid".into(),
     }]);
@@ -1293,4 +1296,393 @@ fn vertical_blurred_captioned_export_matches_its_preview_render() {
         video_agent::media::hash_file(&uncaptioned).unwrap(),
         preview_sha
     );
+}
+
+/// Real local speech recognition. Needs FFmpeg, `whisper-cli` (whisper.cpp),
+/// an already downloaded model (`VIDEO_AGENT_TEST_SPEECH_MODEL`, default
+/// `base.en`) and macOS `say` to synthesize known speech. It never downloads a
+/// model. CI skips it (`--skip real_whisper`) because runners lack whisper.cpp.
+#[test]
+#[ignore]
+fn real_whisper_transcribes_synthesized_speech_with_word_timestamps() {
+    let root = tempfile::tempdir().unwrap();
+    let speech = root.path().join("speech.aiff");
+    let sentence = "The quick brown fox jumps over the lazy dog. Then the bunny wakes up.";
+    assert!(Command::new("say")
+        .arg("-o")
+        .arg(&speech)
+        .arg(sentence)
+        .status()
+        .unwrap()
+        .success());
+    let path = root.path().join("speech.mp4");
+    assert!(Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-n", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=320x180:rate=30:duration=8")
+        .arg("-i")
+        .arg(&speech)
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-af",
+            "apad",
+            "-t",
+            "8",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let workspace = task(root.path(), &[path]);
+    let model = std::env::var("VIDEO_AGENT_TEST_SPEECH_MODEL").unwrap_or_else(|_| "base.en".into());
+    let cancel = CancelToken::default();
+    let engine = WhisperCli::locate(&model, None, &cancel).unwrap();
+    // A pre-cancelled run records nothing.
+    let cancelled = CancelToken::default();
+    cancelled.cancel();
+    assert!(matches!(
+        workspace.transcribe(&engine, &cancelled),
+        Err(AgentError::Cancelled)
+    ));
+    // Cancelling while whisper-cli runs stops and reaps it and records nothing.
+    let running = |root: &std::path::Path| {
+        Command::new("pgrep")
+            .args(["-f", &format!("whisper-cli.*{}", root.display())])
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    };
+    let midway = CancelToken::default();
+    let (started, stopped) = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !running(root.path()) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let started = running(root.path());
+            midway.cancel();
+            started
+        });
+        let result = workspace.transcribe(&engine, &midway);
+        (watcher.join().unwrap(), result)
+    });
+    assert!(started, "whisper-cli was never observed running");
+    assert!(matches!(stopped, Err(AgentError::Cancelled)), "{stopped:?}");
+    assert!(!running(root.path()), "whisper-cli outlived cancellation");
+    let after_cancel = workspace.load().unwrap();
+    assert!(after_cancel
+        .transcription
+        .as_ref()
+        .is_none_or(|journal| journal.records.is_empty()));
+    let task = workspace.transcribe(&engine, &cancel).unwrap();
+    let record = &task.transcription.as_ref().unwrap().records[0];
+    assert_eq!(
+        record.granularity,
+        Some(video_agent::transcript::TimestampGranularity::Word)
+    );
+    let transcripts = Workspace::read_transcripts(workspace.task_dir()).unwrap();
+    let transcript = &transcripts[0];
+    let text = transcript.text().to_lowercase();
+    for word in ["quick", "fox", "lazy", "bunny"] {
+        assert!(text.contains(word), "{word} missing from: {text}");
+    }
+    let mut previous = 0;
+    for word in &transcript.words {
+        assert!(word.start_ms >= previous && word.start_ms <= word.end_ms);
+        assert!(word.end_ms <= task.assets[0].duration_ms);
+        previous = word.start_ms;
+    }
+    let fox = transcript
+        .words
+        .iter()
+        .find(|w| w.text.to_lowercase().starts_with("fox"))
+        .unwrap();
+    assert!(fox.start_ms < 4000, "fox is spoken early: {fox:?}");
+    // DTW timing: every word starts while the speech is still playing, and a
+    // word before a pause ends a bounded time after it starts instead of
+    // stretching into the trailing silence as decoder offsets do.
+    assert!(transcript
+        .engine
+        .word_timing
+        .as_deref()
+        .is_some_and(|t| t.starts_with("dtw:")));
+    let spoken_ms = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&speech)
+        .output()
+        .map(|out| {
+            (String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<f64>()
+                .unwrap()
+                * 1000.0) as u64
+        })
+        .unwrap();
+    let last = transcript.words.last().unwrap();
+    assert!(
+        last.start_ms < spoken_ms
+            && last.end_ms <= last.start_ms + video_agent::transcript::MAX_DTW_WORD_MS,
+        "last word {last:?} is not inside the {spoken_ms} ms of speech"
+    );
+    eprintln!(
+        "{} words; engine {:?}; first: {:?}",
+        transcript.words.len(),
+        transcript.engine,
+        &transcript.words[..3.min(transcript.words.len())]
+    );
+    // Resume is a no-op that reuses the verified transcript.
+    let again = workspace.transcribe(&engine, &cancel).unwrap();
+    assert_eq!(again.transcription, task.transcription);
+}
+
+#[test]
+#[ignore = "requires real FFmpeg/ffprobe; simulated speech, no real model is invoked"]
+fn cut_by_text_snaps_to_the_source_frame_grid_and_needs_fresh_approval() {
+    use video_agent::text_cut::FrameGrid;
+    use video_agent::transcript::{simulated_transcript, SimulatedSpeech};
+    use video_agent::workflow::TextEdit;
+    let root = tempfile::tempdir().unwrap();
+    // 29.97 fps so frame boundaries are not whole milliseconds.
+    let path = root.path().join("ntsc.mp4");
+    assert!(Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-n", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=320x180:rate=30000/1001:duration=4")
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=4"
+        ])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let workspace = task(root.path(), &[path]);
+    let cancel = CancelToken::default();
+    let speech = SimulatedSpeech::new(vec![(
+        "source-1".into(),
+        // Six 600 ms words from 210 ms: "One" 210-810 ... "six." 3210-3810.
+        simulated_transcript("One two three. Four five six.", 210, 3810),
+    )]);
+    workspace.transcribe(&speech, &cancel).unwrap();
+    workspace.manual_draft().unwrap();
+    let approved = approve(&workspace);
+    let revision = approved.plan.as_ref().unwrap().revision;
+
+    // Select "two three." as the clip.
+    let (task, cut) = workspace
+        .cut_by_text(
+            revision,
+            "clip-1",
+            TextEdit::Keep { first: 1, last: 2 },
+            &cancel,
+        )
+        .unwrap();
+    let grid = FrameGrid::new(30000, 1001, false).unwrap();
+    // "two" starts at 810 (frame 24 starts at 800.8); "three." ends at 2010
+    // (frame 61 starts at 2035.4).
+    assert_eq!((cut.start_ms, cut.end_ms), (800, 2035));
+    assert!(grid.is_boundary(cut.start_ms) && grid.is_boundary(cut.end_ms));
+    assert!(task.approval.is_none(), "a text edit revokes approval");
+    let plan = task.plan.as_ref().unwrap();
+    assert_eq!(plan.revision, revision + 1);
+    assert!(plan.clips[0].human_modified);
+    assert!(task.history.iter().any(|e| e.kind == "human_edit"));
+    // The old revision cannot be edited again or approved.
+    assert!(workspace
+        .cut_by_text(
+            revision,
+            "clip-1",
+            TextEdit::Keep { first: 0, last: 1 },
+            &cancel
+        )
+        .is_err());
+    assert!(workspace
+        .approve(
+            &video_agent::workflow::plan_digest(&approved, approved.plan.as_ref().unwrap())
+                .unwrap()
+        )
+        .is_err());
+
+    // Widen to "two" through "five" (the 3 s cap rules out all six words),
+    // then delete "three." from the middle.
+    let (task, _) = workspace
+        .cut_by_text(
+            revision + 1,
+            "clip-1",
+            TextEdit::Keep { first: 1, last: 4 },
+            &cancel,
+        )
+        .unwrap();
+    let (task, cut) = workspace
+        .cut_by_text(
+            task.plan.as_ref().unwrap().revision,
+            "clip-1",
+            TextEdit::Delete { first: 2, last: 2 },
+            &cancel,
+        )
+        .unwrap();
+    let plan = task.plan.as_ref().unwrap();
+    assert_eq!(
+        plan.clips.len(),
+        2,
+        "deleting a middle word splits the clip"
+    );
+    assert_eq!(
+        cut.split_clip_id.as_deref(),
+        Some(plan.clips[1].id.as_str())
+    );
+    assert!(plan.clips[1].reason.starts_with("MANUAL"));
+    for clip in &plan.clips {
+        assert!(grid.is_boundary(clip.start_ms) && grid.is_boundary(clip.end_ms));
+    }
+    assert!(plan.clips[0].end_ms <= 1410 && plan.clips[1].start_ms >= 2010);
+
+    // The edited plan exports once it is approved again.
+    let total: u64 = plan.clips.iter().map(|c| c.end_ms - c.start_ms).sum();
+    approve(&workspace);
+    let completed = workspace.export(&cancel).unwrap();
+    let exported = completed.export.unwrap();
+    assert!(exported.verified);
+    video_agent::media::verify_output(
+        &exported.path,
+        total,
+        true,
+        &cancel,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+}
+
+/// Decoded-frame digests of `path`'s video, in order, from `seek_ms` on.
+fn frame_digests(path: &Path, seek_ms: Option<u64>, frames: u32) -> Vec<String> {
+    let mut command = Command::new("ffmpeg");
+    command.args(["-v", "error", "-nostdin"]);
+    if let Some(ms) = seek_ms {
+        command.arg("-ss").arg(format!("{:.3}", ms as f64 / 1000.0));
+    }
+    let output = command
+        .arg("-i")
+        .arg(path)
+        .args([
+            "-map",
+            "0:v",
+            "-frames:v",
+            &frames.to_string(),
+            "-f",
+            "framemd5",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.rsplit(',').next().unwrap().trim().to_string())
+        .collect()
+}
+
+#[test]
+#[ignore = "requires real FFmpeg/ffprobe; no real model is invoked"]
+fn frame_grid_boundaries_match_where_export_seeks_even_when_video_starts_late() {
+    use video_agent::text_cut::FrameGrid;
+    let root = tempfile::tempdir().unwrap();
+    let plain = root.path().join("plain.mp4");
+    assert!(Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-n", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=160x90:rate=30000/1001:duration=2")
+        .args(["-f", "lavfi", "-i", "sine=duration=2"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac"
+        ])
+        .arg(&plain)
+        .status()
+        .unwrap()
+        .success());
+    // Same frames, but the video starts 50 ms after the audio and the file.
+    let late = root.path().join("late.mp4");
+    assert!(Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-n", "-i"])
+        .arg(&plain)
+        .args(["-itsoffset", "0.05", "-i"])
+        .arg(&plain)
+        .args(["-map", "1:v", "-map", "0:a", "-c", "copy"])
+        .arg(&late)
+        .status()
+        .unwrap()
+        .success());
+    for (path, offset_us) in [(&plain, 0), (&late, 50_000)] {
+        let info =
+            video_agent::media::probe(path, &CancelToken::default(), Duration::from_secs(30))
+                .unwrap();
+        let asset = Asset {
+            id: "source-1".into(),
+            path: path.clone(),
+            sha256: "unused".into(),
+            size: 0,
+            modified_ns: 0,
+            duration_ms: info.duration_ms,
+            width: info.width,
+            height: info.height,
+            has_audio: info.has_audio,
+        };
+        let grid =
+            FrameGrid::probe(&asset, &CancelToken::default(), Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            (grid.num, grid.den, grid.offset_us, grid.variable),
+            (30000, 1001, offset_us, false)
+        );
+        let all = frame_digests(path, None, 12);
+        // Frame 0 is at ceil_ms(0) (0 ms, or 50 ms when late); start at frame 1.
+        let mut boundary = grid.ceil_ms(grid.ceil_ms(0) + 1);
+        for frame in 1..10 {
+            // A clip starting at a boundary begins with that frame; one
+            // millisecond later it begins with the next frame.
+            assert_eq!(
+                frame_digests(path, Some(boundary), 1)[0],
+                all[frame],
+                "{path:?} {boundary}"
+            );
+            assert_eq!(
+                frame_digests(path, Some(boundary + 1), 1)[0],
+                all[frame + 1],
+                "{path:?} {boundary}"
+            );
+            boundary = grid.ceil_ms(boundary + 1);
+        }
+    }
 }

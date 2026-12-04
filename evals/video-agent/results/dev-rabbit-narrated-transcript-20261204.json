@@ -1,0 +1,431 @@
+{
+  "schema_version": 1,
+  "kind": "sanitized_real_development_run_summary",
+  "task_id": "dev-rabbit-narrated-transcript",
+  "split": "dev",
+  "recorded_date": "2026-12-04",
+  "suite": "Outside the frozen visual-selection-v1 suite (its input adds narration), so results/status.json does not count these calls.",
+  "outcome": "text_edited_export_verified",
+  "scope": "One user-approved development run of the transcript path: local whisper.cpp transcription, transcript-aware planning with a cited word span, a cut by text, re-approval and verified export. Single excerpt with synthesized narration; not a heldout result, a semantic score or a speech-recognition benchmark.",
+  "backend": "openai_responses",
+  "requested_model": "gpt-6-luna",
+  "cloud_consent": true,
+  "consent_covers_transcript": true,
+  "platform": {
+    "architecture": "arm64",
+    "os": "macOS 26.7.1 (25G241)",
+    "ffmpeg": "7.1.1",
+    "whisper_cpp": "1.9.6 (Homebrew)",
+    "speech_model": "base.en"
+  },
+  "input": {
+    "clip_id": "bbb-dev-001",
+    "original_source_sha256": "738e2f999860553d056dd79c952f58f63cbb73892a57c72342ce9e5330d9d2d7",
+    "prepared_sha256": "23b9fed9adf90a08bb63280c43166c80e96ad64394c5828e7ad71140a9357775",
+    "prepared_note": "Freshly prepared by evals/video-agent/materials.py from the pinned, hash-matched source member. Its bytes differ from the 2026-10-16 prepared clip (6e084b65...) although FFmpeg 7.1.1 is reported for both; the interval and recipe are the same.",
+    "narrated_sha256": "41d8db8db13e58b7e5318dd080137ac4b0ad4e06319b62b7806f94fe20289c08",
+    "duration_ms": 75000,
+    "narration": {
+      "kind": "synthesized_test_narration",
+      "generator": "macOS `say -v Samantha`",
+      "lines": 8,
+      "onsets_ms": [
+        2000,
+        9000,
+        15000,
+        25500,
+        33500,
+        43500,
+        52000,
+        66000
+      ],
+      "spoken_ms": [
+        3335,
+        2389,
+        2375,
+        2341,
+        1819,
+        2284,
+        2305,
+        2271
+      ],
+      "mix": "Narration mixed over the excerpt's own audio at film volume 0.2. The narration describes the excerpt; it is not part of Big Buck Bunny.",
+      "line_audio_sha256": [
+        "1d85b37a49dcb3e34468d789ee069ce301a7e89abaf86cb95f5fe71f70296d16",
+        "5c651b4be81c02dce98cd7c77551da08732f20a59f2589ace48558a8518a1cb5",
+        "df37b7a80ee34011a0ecb68e25c7d79e84b7dd8dbdc8b58588404c81c49a1038",
+        "1aa1f229ebe180cbf1e2961ed043a879474bb9b33f9c0ee737612516c5333b71",
+        "b2476c3c6ed7f98a888b92e055d0a9439daa523affbf2df904bc3a443e9d3237",
+        "82c16d67aa916f1d9127a326b8874a11d2f7db8034adf1f748f24c531c84b14e",
+        "2d507f1bef7b013f4ee6aa41e6efe78b914d824b34568c66056a704fa351ec71",
+        "0d51a7a2224515ec255cc78b6e4a014ee965d977ab5c0c41ada4154d3efd4ef6"
+      ]
+    }
+  },
+  "intent": "Cut a short sequence of the big rabbit waking up and climbing out of his burrow. Use what the narrator says to find those moments.",
+  "target_duration_ms": 10000,
+  "samples": [
+    "source-1-3125",
+    "source-1-9375",
+    "source-1-15625",
+    "source-1-21875",
+    "source-1-28125",
+    "source-1-34375",
+    "source-1-40625",
+    "source-1-46875",
+    "source-1-53125",
+    "source-1-59375",
+    "source-1-65625",
+    "source-1-71875"
+  ],
+  "runs": [
+    {
+      "run": "run-1-decoder-offsets",
+      "outcome": "export_verified_but_text_cut_did_not_match_its_words",
+      "transcription": {
+        "code_commit": "63d5add",
+        "word_timing": "whisper decoder token offsets",
+        "transcript_sha256": "1bee3484b0a3942d573c56204e0719c042160572c49ee569637385fa7c808bc2",
+        "words": 70,
+        "segments": 8,
+        "segment_ms": [
+          [
+            0,
+            9040
+          ],
+          [
+            9040,
+            15080
+          ],
+          [
+            15080,
+            25560
+          ],
+          [
+            25560,
+            33560
+          ],
+          [
+            33560,
+            43480
+          ],
+          [
+            43480,
+            52120
+          ],
+          [
+            52120,
+            66060
+          ],
+          [
+            66060,
+            75000
+          ]
+        ],
+        "recognition_errors": [
+          "Line 7 \"Out in the meadow\" was transcribed as \"But in the meadow\"."
+        ]
+      },
+      "model_calls": [
+        {
+          "call_id": "call-1",
+          "code_commit": "85b2e0f",
+          "prompt_version": "video-agent-vision-v5",
+          "requested_model": "gpt-6-luna",
+          "reported_model": "gpt-6-luna",
+          "status": "rejected",
+          "input_tokens": 6571,
+          "output_tokens": 424,
+          "elapsed_ms": 7339,
+          "estimated_cost_usd": 0.001033375,
+          "transcripts_sent": [
+            "1bee3484b0a3942d573c56204e0719c042160572c49ee569637385fa7c808bc2"
+          ],
+          "proposed_clips": [
+            {
+              "start_ms": 13125,
+              "end_ms": 18125,
+              "evidence_ids": [
+                "source-1-15625"
+              ],
+              "transcript_citation": {
+                "first_word": 18,
+                "last_word": 20
+              }
+            },
+            {
+              "start_ms": 19375,
+              "end_ms": 24375,
+              "evidence_ids": [
+                "source-1-21875"
+              ],
+              "transcript_citation": {
+                "first_word": 23,
+                "last_word": 26
+              }
+            }
+          ]
+        },
+        {
+          "call_id": "call-2",
+          "code_commit": "85b2e0f",
+          "prompt_version": "video-agent-vision-v5",
+          "requested_model": "gpt-6-luna",
+          "reported_model": "gpt-6-luna",
+          "status": "rejected",
+          "input_tokens": 7080,
+          "output_tokens": 259,
+          "elapsed_ms": 3572,
+          "estimated_cost_usd": 0.0010145,
+          "transcripts_sent": [
+            "1bee3484b0a3942d573c56204e0719c042160572c49ee569637385fa7c808bc2"
+          ],
+          "proposed_clips": [
+            {
+              "start_ms": 13125,
+              "end_ms": 18125,
+              "evidence_ids": [
+                "source-1-15625"
+              ],
+              "transcript_citation": {
+                "first_word": 18,
+                "last_word": 20
+              }
+            },
+            {
+              "start_ms": 19375,
+              "end_ms": 24375,
+              "evidence_ids": [
+                "source-1-21875"
+              ],
+              "transcript_citation": {
+                "first_word": 23,
+                "last_word": 27
+              }
+            }
+          ]
+        },
+        {
+          "call_id": "call-3",
+          "code_commit": "73e99a1",
+          "prompt_version": "video-agent-vision-v6",
+          "requested_model": "gpt-6-luna",
+          "reported_model": "gpt-6-luna",
+          "status": "validated",
+          "input_tokens": 7577,
+          "output_tokens": 164,
+          "elapsed_ms": 2567,
+          "estimated_cost_usd": 0.001029125,
+          "transcripts_sent": [
+            "1bee3484b0a3942d573c56204e0719c042160572c49ee569637385fa7c808bc2"
+          ],
+          "proposed_clips": [
+            {
+              "start_ms": 15080,
+              "end_ms": 25560,
+              "evidence_ids": [
+                "source-1-15625",
+                "source-1-21875"
+              ],
+              "transcript_citation": {
+                "first_word": 18,
+                "last_word": 27
+              }
+            }
+          ]
+        }
+      ],
+      "rejections": [
+        "call-1 and call-2 (prompt v5) each proposed a sample-centred five-second interval that ended or started inside the cited sentence; local validation refused both with 'Cited transcript words must lie inside the clip'. Neither was applied."
+      ],
+      "first_validated_proposal": {
+        "call_id": "call-3",
+        "prompt_version": "video-agent-vision-v6",
+        "clip_ms": [
+          15080,
+          25560
+        ],
+        "citation": {
+          "first_word": 18,
+          "last_word": 27
+        },
+        "quote": "Now he wakes up and climbs out of his burrow."
+      },
+      "text_cut": {
+        "command": "agent-task cut-text --revision 1 --clip clip-1 --keep-words 18-24",
+        "kept_text": "Now he wakes up and climbs out",
+        "saved_revision": 2,
+        "clip_ms": [
+          15041,
+          21666
+        ],
+        "approval_revoked": true,
+        "stale_approval_refused": true,
+        "stale_revision_refused": true
+      },
+      "verified_export": {
+        "plan_digest": "6feb6976e486da67d6e57e0bc125b2c40420a7c7248fcc61bec1915e8d794b9c",
+        "sha256": "1fce17947f48e7c39bcb087aeec60ae234f0edba9938d416849e51934c3f9716",
+        "duration_ms": 6633,
+        "verified": true
+      },
+      "independent_audio_check": "whisper-cli on the exported audio heard \"Now he wakes up and climbs out of his burrow.\": the three words the cut removed were still in the clip.",
+      "diagnosis": "Decoder offsets stretched the sentence, spoken from 15.0 to 17.4 s, across 15.08–25.56 s and placed \"of his burrow\" after 21.65 s. The cut was correct for those times, but the times were wrong. Fixed in 921d7e1 by timing words with whisper.cpp DTW alignment.",
+      "usage": {
+        "model_calls": 3,
+        "input_tokens": 21228,
+        "output_tokens": 847,
+        "estimated_cost_usd": 0.003076999999999999
+      }
+    },
+    {
+      "run": "run-2-dtw",
+      "outcome": "text_edited_export_verified",
+      "runtime_code_commit": "921d7e1",
+      "transcription": {
+        "word_timing": "dtw:base.en",
+        "transcript_sha256": "c44e9f0f1602db11adf5192fec443d7ba4b7b9e42b02b7788ccfc28b58d97848",
+        "words": 70,
+        "segments": 8,
+        "segment_ms": [
+          [
+            2140,
+            6620
+          ],
+          [
+            9260,
+            12460
+          ],
+          [
+            15120,
+            18560
+          ],
+          [
+            25600,
+            29020
+          ],
+          [
+            33580,
+            36620
+          ],
+          [
+            43560,
+            47180
+          ],
+          [
+            52180,
+            55640
+          ],
+          [
+            65040,
+            69600
+          ]
+        ],
+        "segment_start_minus_narration_onset_ms": [
+          140,
+          260,
+          120,
+          100,
+          80,
+          60,
+          180,
+          -960
+        ],
+        "recognition_errors": [
+          "Line 7 \"Out in the meadow\" was again transcribed as \"But in the meadow\"."
+        ],
+        "timing_note": "Seven of eight segments start 60–260 ms after the narration onset. The last starts 960 ms early. A word ends where the next begins or 1.5 s after it starts, so each segment ends up to 1.5 s after its speech."
+      },
+      "model_calls": [
+        {
+          "call_id": "call-1",
+          "code_commit": "921d7e1",
+          "prompt_version": "video-agent-vision-v6",
+          "requested_model": "gpt-6-luna",
+          "reported_model": "gpt-6-luna",
+          "status": "validated",
+          "input_tokens": 7045,
+          "output_tokens": 542,
+          "elapsed_ms": 5763,
+          "estimated_cost_usd": 0.001151625,
+          "transcripts_sent": [
+            "c44e9f0f1602db11adf5192fec443d7ba4b7b9e42b02b7788ccfc28b58d97848"
+          ],
+          "proposed_clips": [
+            {
+              "start_ms": 13125,
+              "end_ms": 24375,
+              "evidence_ids": [
+                "source-1-15625",
+                "source-1-21875"
+              ],
+              "transcript_citation": {
+                "first_word": 19,
+                "last_word": 27
+              }
+            }
+          ]
+        }
+      ],
+      "first_validated_proposal": {
+        "call_id": "call-1",
+        "prompt_version": "video-agent-vision-v6",
+        "clip_ms": [
+          13125,
+          24375
+        ],
+        "citation": {
+          "first_word": 19,
+          "last_word": 27
+        },
+        "quote": "he wakes up and climbs out of his burrow."
+      },
+      "approved_revision_1": true,
+      "text_cut": {
+        "command": "agent-task cut-text --revision 1 --clip clip-1 --keep-words 18-24",
+        "kept_text": "Now he wakes up and climbs out",
+        "saved_revision": 2,
+        "clip_ms": [
+          15083,
+          16708
+        ],
+        "frame_grid": "24 fps nominal",
+        "approval_revoked": true,
+        "stale_approval_refused": true,
+        "citation_after_cut": "The model's citation (words 19–27) is kept unchanged as provenance; agent-task transcript reports inside_clip false because the human cut dropped words 25–27."
+      },
+      "approved_revision_2": true,
+      "verified_export": {
+        "plan_digest": "d6fd0ea24de7c2de88681fd4c09724952226bf606c92c1963074a69243073d5b",
+        "sha256": "92a9d96b8f579f89b3f9a4a90cc297c04586dd6ac5b28166611f3d66a2a6574d",
+        "duration_ms": 1633,
+        "has_audio": true,
+        "verified": true
+      },
+      "independent_audio_check": "whisper-cli on the exported audio heard \"Now he wakes up and climbs out\" followed by a one-word fragment at the cut, and none of \"of his burrow\".",
+      "usage": {
+        "model_calls": 1,
+        "input_tokens": 7045,
+        "output_tokens": 542,
+        "estimated_cost_usd": 0.001151625,
+        "transcription_wall_s": 2.07
+      }
+    }
+  ],
+  "total_estimated_cost_usd": 0.004229,
+  "cost_note": "Estimates from the app's configured rates, not an invoice.",
+  "semantic_scores": null,
+  "human_review": "Not semantically reviewed. The development agent ran the CLI; the desktop Cut by text panel was exercised only by headless UI tests in this run.",
+  "media_published": false,
+  "media_note": "No exported clip is committed: it contains synthesized narration, so only hashes are recorded.",
+  "limitations": [
+    "Single public development excerpt with synthesized, clearly articulated narration over quiet film audio; real dialogue, music, overlapping speakers and accents are untested.",
+    "base.en word timing is whisper.cpp DTW alignment, not forced alignment; one of eight lines started about 1 s early.",
+    "The model saw 12 sampled frames and transcript text, not video or audio.",
+    "Provider trace IDs, raw model prose beyond clip reasons, and local paths are omitted; private captures are retained outside the repository.",
+    "Per-run commits identify development snapshots; run-1 call-3 used the v6 prompt before it was committed as 73e99a1."
+  ],
+  "attribution": "(c) copyright 2008, Blender Foundation / www.bigbuckbunny.org",
+  "license_url": "https://creativecommons.org/licenses/by/3.0/",
+  "changes": "Excerpt trimmed and re-encoded by the dataset recipe, then mixed with synthesized narration that is not part of the film. No endorsement is implied."
+}

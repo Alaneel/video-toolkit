@@ -217,6 +217,7 @@ fn reserve(
         status: "feedback_reserved".into(),
         decision: None,
         error: None,
+        transcripts: vec![],
     };
     task.usage.model_calls += 1;
     task.usage.input_tokens += record.input_tokens;
@@ -691,6 +692,7 @@ pub fn run(
                                         uncertainty: c.uncertainty,
                                         evidence_ids: c.evidence_ids,
                                         human_modified: false,
+                                        citation: None,
                                     })
                                     .collect(),
                                 summary: decision.summary,
@@ -854,6 +856,7 @@ pub fn spawn_preview(workspace: &Path, cancel: &CancelToken) -> Result<Child> {
             uncertainty: "Not a final deliverable".into(),
             evidence_ids: vec![],
             human_modified: true,
+            citation: None,
         };
         media::preview(&asset, &clip)
     })

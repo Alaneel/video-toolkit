@@ -74,6 +74,7 @@ impl SimulatedReviewer {
             status: "feedback_completed".into(),
             decision: None,
             error: None,
+            transcripts: vec![],
         }
     }
 }
@@ -129,6 +130,7 @@ fn blue_revision(request: &ReviewRequest) -> ReviewDecision {
             reason: "SIMULATED source-evidenced blue interval".into(),
             uncertainty: "Sparse source JPEGs do not establish motion or sound".into(),
             evidence_ids: vec![evidence.id.clone()],
+            transcript_citation: None,
         }],
     }
 }
@@ -176,6 +178,7 @@ fn oversized_revision_metadata(request: &ReviewRequest) -> ReviewDecision {
                     reason: "r".repeat(8000),
                     uncertainty: "u".repeat(8000),
                     evidence_ids: vec![sample.id.clone()],
+                    transcript_citation: None,
                 }
             })
             .collect(),
@@ -198,6 +201,7 @@ fn oversized_revision_metadata(request: &ReviewRequest) -> ReviewDecision {
                 uncertainty: clip.uncertainty.clone(),
                 evidence_ids: clip.evidence_ids.clone(),
                 human_modified: false,
+                citation: None,
             })
             .collect(),
         summary: decision.summary.clone(),
@@ -859,6 +863,7 @@ fn insufficient_shared_call_token_or_cost_budget_admits_no_provider_call() {
                     status: "completed".into(),
                     decision: None,
                     error: None,
+                    transcripts: vec![],
                 };
                 before.model_calls.push(requestless_record);
                 // Only this synthetic test's persisted task is deliberately precharged.

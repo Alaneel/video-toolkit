@@ -212,10 +212,29 @@
     "independent_media_review": {"status": "passed", "plan_digest_recomputed": true, "source_sample_shard_and_output_hashes_match": true, "single_output_and_export_reused_event": true, "first_120_frames_expected_source_ssim": 0.995450, "first_120_frames_wrong_source_ssim": 0.399726, "last_120_frames_expected_source_ssim": 0.977238, "last_120_frames_wrong_source_ssim": 0.405069, "semantic_review": false},
     "artifact_note": "Additional genuine screenshots, output and private raw task audit are in the local follow-up delivery, not copied into the repository. This is not a continuous screen recording or a model demonstration."
   },
+  "transcript_follow_up": {
+    "recorded_date_utc": "2026-12-04",
+    "status": "user_approved_text_cut_export_verified",
+    "record": "../evals/video-agent/results/dev-rabbit-narrated-transcript-20261204.json",
+    "runtime_code_commit": "921d7e1",
+    "speech_engine": {"backend": "whisper.cpp whisper-cli", "version": "1.9.6", "model": "base.en", "word_timing": "dtw:base.en", "model_downloaded_with_explicit_consent": true},
+    "input": "bbb-dev-001 with synthesized macOS `say` narration (8 lines) mixed over the film audio; the narration is not part of the film",
+    "real_model_calls": 4,
+    "validated_proposals": 2,
+    "rejected_proposals": 2,
+    "rejection_reason": "Prompt v5 proposals cut through the cited sentence and failed the inside-the-clip citation check; prompt v6 adds whole-sentence speech windows",
+    "estimated_cost_usd": 0.004229,
+    "text_cut": "Kept words 18-24, \"Now he wakes up and climbs out\"; approval revoked, stale digest and stale revision refused, revision 2 approved, export verified",
+    "independent_audio_check": "whisper-cli on the DTW-run export heard the kept words and not the cut ones; the earlier decoder-offset run exported all eight words, which led to the DTW fix",
+    "end_to_end_validated": false,
+    "workflow_smoke_verified": true,
+    "semantic_scores": null,
+    "scope": "One development excerpt with synthesized narration, driven through the CLI by the development agent. Not a heldout result, a semantic score or a speech-recognition benchmark; the desktop Cut by text panel was covered by headless UI tests only."
+  },
   "attribution": "(c) copyright 2008, Blender Foundation / www.bigbuckbunny.org",
   "media_license": "https://creativecommons.org/licenses/by/3.0/",
   "source_rights": "https://peach.blender.org/about/",
   "changes": "Source trimmed and re-encoded for development; manual source intervals reordered and re-encoded; the user-authorized model-origin export removes the first proposed clip and re-encodes the remaining four; genuine app/player screenshots. Snapshot walkthrough is a still-image presentation, not a continuous screen recording.",
   "dependency_notices": {"collection": "THIRD_PARTY_NOTICES.txt", "target": "aarch64-apple-darwin", "third_party_packages": 240, "embedded_font_notices": 4, "distinct_original_texts": 188, "bytes": 1219678, "additional_source_header_role": "copyright and license reference only; not full license terms", "unresolved_original_code_license_texts": 6, "legal_compliance_audit_complete": false},
-  "remaining": ["native GUI interruption/resume of a real-model-origin export, distinct from earlier manual and automated recovery checks", "frozen semantic human comparisons against baseline", "full real-model demo recording", "heldout validation of the user-approved Luna default after code/prompt freeze", "resolve six original dependency code-license notice gaps and obtain target-specific distribution approval before public binary distribution"]
+  "remaining": ["native GUI interruption/resume of a real-model-origin export, distinct from earlier manual and automated recovery checks", "frozen semantic human comparisons against baseline", "full real-model demo recording", "heldout validation of the user-approved Luna default after code/prompt freeze", "transcript path on real dialogue, music and heldout footage", "native GUI walkthrough of Cut by text", "resolve six original dependency code-license notice gaps and obtain target-specific distribution approval before public binary distribution"]
 }

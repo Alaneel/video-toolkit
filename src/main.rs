@@ -259,6 +259,27 @@ enum AgentTaskCommands {
     Show { workspace: PathBuf },
     /// Extract bounded timestamped JPEG samples, reusing completed samples
     Sample { workspace: PathBuf },
+    /// List local speech models, their exact download sizes and whether each is present
+    Models,
+    /// Download one speech model after explicit consent to its exact byte size; verifies SHA-256
+    DownloadModel {
+        #[clap(long)]
+        model: String,
+        /// Must equal the model's exact size in bytes, as listed by `models`
+        #[clap(long)]
+        accept_download_bytes: u64,
+    },
+    /// Transcribe every audio-bearing source locally with whisper.cpp; nothing is uploaded
+    Transcribe {
+        workspace: PathBuf,
+        #[clap(long, default_value = video_agent::transcript::DEFAULT_MODEL_ID)]
+        model: String,
+        /// `auto` or a 2-3 letter code; English-only models always use `en`
+        #[clap(long)]
+        language: Option<String>,
+    },
+    /// Print the verified local transcripts of a task
+    Transcript { workspace: PathBuf },
     /// Call the real OpenAI vision backend; requires credentials and explicit consent
     Analyze {
         workspace: PathBuf,
@@ -272,6 +293,21 @@ enum AgentTaskCommands {
         workspace: PathBuf,
         #[clap(long)]
         plan: PathBuf,
+    },
+    /// Cut the saved draft by transcript words on the source's frame grid; revokes approval
+    CutText {
+        workspace: PathBuf,
+        /// The saved plan revision this edit is based on
+        #[clap(long)]
+        revision: u64,
+        #[clap(long)]
+        clip: String,
+        /// Set the clip's in/out points around words FIRST-LAST (inclusive indices)
+        #[clap(long, value_name = "FIRST-LAST", conflicts_with = "delete_words")]
+        keep_words: Option<String>,
+        /// Remove words FIRST-LAST from the clip, trimming or splitting it
+        #[clap(long, value_name = "FIRST-LAST")]
+        delete_words: Option<String>,
     },
     /// Confirm exactly the displayed plan digest, not a newer unseen version
     Approve {
@@ -1005,9 +1041,14 @@ impl AgentTaskCommands {
             Self::Create { .. } => "create",
             Self::Show { .. } => "show",
             Self::Sample { .. } => "sample",
+            Self::Models => "models",
+            Self::DownloadModel { .. } => "download-model",
+            Self::Transcribe { .. } => "transcribe",
+            Self::Transcript { .. } => "transcript",
             Self::Analyze { .. } => "analyze",
             Self::ManualDraft { .. } => "manual-draft",
             Self::Edit { .. } => "edit",
+            Self::CutText { .. } => "cut-text",
             Self::Approve { .. } => "approve",
             Self::Export { .. } => "export",
             Self::Validate { .. } => "validate",
@@ -1170,8 +1211,9 @@ fn agent_discovery() -> serde_json::Value {
     };
     serde_json::json!({
         "capability_schema": "video-agent-capabilities/v1",
-        "commands": ["discover", "create", "show", "sample", "analyze", "manual-draft",
-            "edit", "validate", "preview", "quality", "preview-latest", "trajectory",
+        "commands": ["discover", "create", "show", "sample", "models", "download-model",
+            "transcribe", "transcript", "analyze", "manual-draft",
+            "edit", "cut-text", "validate", "preview", "quality", "preview-latest", "trajectory",
             "iterate", "smart-iterate", "smart-status", "smart-adopt", "approve", "export"],
         "json_mode": "agent-task --json COMMAND",
         "structured_edit_plan": {
@@ -1186,8 +1228,20 @@ fn agent_discovery() -> serde_json::Value {
             {"tool": "ffprobe", "external": true, "bundled": false,
              "purpose": "local media stream and duration inspection"},
             {"tool": "ffplay", "external": true, "bundled": false, "optional": true,
-             "purpose": "native desktop source-interval playback; not needed for headless preview rendering"}
+             "purpose": "native desktop source-interval playback; not needed for headless preview rendering"},
+            {"tool": "whisper-cli", "external": true, "bundled": false, "optional": true,
+             "purpose": "local speech transcription (whisper.cpp); audio and transcripts stay on this machine"}
         ],
+        "transcription": {"local": true, "engine": "whisper.cpp whisper-cli",
+            "model_weights_bundled": false, "download_requires_explicit_per_model_consent": true,
+            "consent_must_name_exact_bytes": true, "checksum": "pinned SHA-256 per model",
+            "model_revision": video_agent::transcript::MODEL_REVISION,
+            "timestamps": "word-level from engine token timestamps, else segment-level",
+            "resumable": true, "cancellable": true,
+            "transcript_text_sent_to_model": "only under cloud consent whose wording names transcript text",
+            "maximum_transcript_words_per_request": video_agent::vision::MAX_REQUEST_TRANSCRIPT_WORDS,
+            "clip_citations": "inclusive word indices bound to the transcript digest; cited words must lie inside a model clip and a clip containing speech must cite",
+            "citation_validation": "deterministic and local"},
         "dependency_installation_checked": false,
         "preview": {"whole_plan": true, "requires_approval": false, "is_final_export": false,
             "maximum_duration_ms": MAX_PREVIEW_MS, "maximum_clip_count": MAX_CLIPS,
@@ -1210,7 +1264,7 @@ fn agent_discovery() -> serde_json::Value {
             "automatic_export": false, "explicit_adoption_command": "smart-adopt"},
         "cloud": {"commands": ["analyze", "smart-iterate"],
             "explicit_consent_required": true, "credentials_required": true,
-            "uploads": {"analyze": "bounded labeled source JPEG observations, intent and source metadata",
+            "uploads": {"analyze": "bounded labeled source JPEG observations, intent and source metadata, plus local transcript text under consent that names it",
                 "smart-iterate": "rendered-preview JPEGs, bounded source JPEG samples, intent, current plan and objective quality"},
             "source_video_uploaded": false, "audio_uploaded": false,
             "sparse_samples_only": true},
@@ -1250,6 +1304,74 @@ fn execute_agent_task(command: AgentTaskCommands) -> video_agent::Result<AgentTa
             workspace,
             false,
         ),
+        AgentTaskCommands::Models => {
+            use video_agent::transcript::{self, ModelState};
+            let models: Vec<_> = transcript::MODELS
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.id, "file_name": m.file_name, "size_bytes": m.size_bytes,
+                        "size": m.size_label(), "sha256": m.sha256, "languages": m.language_label(),
+                        "present": transcript::model_state(m) == ModelState::Present,
+                        "unexpected_file": transcript::model_state(m) == ModelState::Unexpected,
+                        "url": m.url(),
+                    })
+                })
+                .collect();
+            return AgentTaskOutput::report(serde_json::json!({
+                "model_dir": transcript::model_dir()?, "default_model": transcript::DEFAULT_MODEL_ID,
+                "whisper_cli_found": transcript::find_whisper_cli().is_ok(),
+                "models": models,
+                "download": "agent-task download-model --model ID --accept-download-bytes SIZE_BYTES",
+            }));
+        }
+        AgentTaskCommands::DownloadModel {
+            model,
+            accept_download_bytes,
+        } => {
+            use video_agent::transcript::{self, DownloadConsent, ModelSpec};
+            let spec = ModelSpec::find(&model)?;
+            let consent = DownloadConsent {
+                model_id: model,
+                accepted_bytes: accept_download_bytes,
+            };
+            let last = std::cell::Cell::new(0u64);
+            let path = transcript::download_model(spec, &consent, &cancel, &|done, total| {
+                let step = total / 20;
+                if done == total || done >= last.get() + step.max(1) {
+                    last.set(done);
+                    eprintln!("Downloading {}: {done} / {total} bytes", spec.id);
+                }
+            })?;
+            return AgentTaskOutput::report(serde_json::json!({
+                "model": spec.id, "path": path, "size_bytes": spec.size_bytes,
+                "sha256_verified": spec.sha256,
+            }));
+        }
+        AgentTaskCommands::Transcribe {
+            workspace,
+            model,
+            language,
+        } => {
+            let opened = Workspace::open(&workspace)?;
+            let engine = video_agent::WhisperCli::locate(&model, language.as_deref(), &cancel)?;
+            (opened.transcribe(&engine, &cancel)?, workspace, false)
+        }
+        AgentTaskCommands::Transcript { workspace } => {
+            let transcripts = Workspace::read_transcripts(&workspace)?;
+            let quotes: Vec<_> = Workspace::read_cited_quotes(&workspace)?
+                .into_iter()
+                .map(|(clip_id, quote)| match quote {
+                    Ok(quote) => serde_json::json!(quote),
+                    Err(problem) => serde_json::json!({"clip_id": clip_id, "problem": problem}),
+                })
+                .collect();
+            return AgentTaskOutput::report(serde_json::json!({
+                "plan_citations": quotes,
+                "transcripts": transcripts,
+                "verification": "file digests and source/engine binding checked; sources not re-hashed by this read-only command",
+            }));
+        }
         AgentTaskCommands::Analyze {
             workspace,
             allow_cloud,
@@ -1282,6 +1404,42 @@ fn execute_agent_task(command: AgentTaskCommands) -> video_agent::Result<AgentTa
                 workspace,
                 false,
             )
+        }
+        AgentTaskCommands::CutText {
+            workspace,
+            revision,
+            clip,
+            keep_words,
+            delete_words,
+        } => {
+            use video_agent::workflow::TextEdit;
+            let range = |text: &str| -> Result<(usize, usize), video_agent::AgentError> {
+                text.split_once('-')
+                    .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
+                    .ok_or_else(|| {
+                        video_agent::AgentError::Invalid(
+                            "Word ranges are FIRST-LAST, for example 12-18".into(),
+                        )
+                    })
+            };
+            let edit = match (keep_words, delete_words) {
+                (Some(text), None) => {
+                    let (first, last) = range(&text)?;
+                    TextEdit::Keep { first, last }
+                }
+                (None, Some(text)) => {
+                    let (first, last) = range(&text)?;
+                    TextEdit::Delete { first, last }
+                }
+                _ => {
+                    return Err(video_agent::AgentError::Invalid(
+                        "Pass exactly one of --keep-words or --delete-words".into(),
+                    ))
+                }
+            };
+            let (task, _) =
+                Workspace::open(&workspace)?.cut_by_text(revision, &clip, edit, &cancel)?;
+            (task, workspace, false)
         }
         AgentTaskCommands::Approve {
             workspace,
@@ -2315,6 +2473,7 @@ mod cli_tests {
             status: "rejected".into(),
             decision: None,
             error: None,
+            transcripts: vec![],
         };
         let cases = [
             (

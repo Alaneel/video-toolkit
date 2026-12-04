@@ -91,6 +91,21 @@ impl Capture {
         env_when_capturing("VTK_PALETTE")
     }
 
+    /// `VTK_TEXT_CUT=clip-1` or `clip-1:18-24`: open that clip's Cut by text
+    /// panel on the Agent's edit page, optionally with words 18–24 selected.
+    pub fn text_cut() -> Option<(String, Option<(usize, usize)>)> {
+        let value = env_when_capturing("VTK_TEXT_CUT")?;
+        let (clip, words) = match value.split_once(':') {
+            Some((clip, words)) => (clip, Some(words)),
+            None => (value.as_str(), None),
+        };
+        let selection = words.and_then(|w| {
+            let (a, b) = w.split_once('-')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        });
+        Some((clip.to_string(), selection))
+    }
+
     /// The page named by `VTK_PAGE`, lower-case.
     pub fn page() -> Option<String> {
         std::env::var("VTK_PAGE").ok().map(|p| p.to_lowercase())

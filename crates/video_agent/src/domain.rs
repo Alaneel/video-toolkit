@@ -113,6 +113,36 @@ pub struct ClipProposal {
     pub reason: String,
     pub uncertainty: String,
     pub evidence_ids: Vec<String>,
+    /// Words of this source's local transcript that the clip is about. Only
+    /// meaningful when that transcript was sent with the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_citation: Option<WordSpan>,
+}
+
+/// Inclusive word indices into one source's transcript, as the model cites them.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WordSpan {
+    pub first_word: u32,
+    pub last_word: u32,
+}
+
+/// A clip's cited transcript words, bound to the exact transcript file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptCitation {
+    pub transcript_sha256: String,
+    /// Inclusive word indices.
+    pub first_word: u32,
+    pub last_word: u32,
+}
+
+/// Which transcript a model request carried for a source.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptRef {
+    pub source_id: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -126,6 +156,10 @@ pub struct Clip {
     pub uncertainty: String,
     pub evidence_ids: Vec<String>,
     pub human_modified: bool,
+    /// Left out of the JSON when absent, so plans without transcripts keep
+    /// their digests and approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation: Option<TranscriptCitation>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -160,6 +194,7 @@ pub struct Approval {
 pub enum TaskStatus {
     Created,
     Sampling,
+    Transcribing,
     AwaitingConsent,
     Analyzing,
     Review,
@@ -215,6 +250,9 @@ pub struct ModelCall {
     pub status: String,
     pub decision: Option<VisionDecision>,
     pub error: Option<String>,
+    /// Transcripts whose text this request carried (empty for frames only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcripts: Vec<TranscriptRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -243,6 +281,8 @@ pub struct VisionRequest {
     pub remaining_frames: u32,
     pub limits: Limits,
     pub feedback: Option<String>,
+    /// Local transcripts to send, only under consent that names transcript text.
+    pub transcripts: Vec<crate::transcript::Transcript>,
 }
 
 pub struct VisionOutcome {
@@ -295,6 +335,13 @@ pub struct Task {
     pub usage: Usage,
     /// Consent covers JPEG samples up to max_frames for these exact asset hashes.
     pub cloud_consent: bool,
+    /// True only when consent was granted under wording that names local
+    /// transcript text; older frame-only consent never sends a transcript.
+    #[serde(default)]
+    pub consent_covers_transcript: bool,
+    /// Local speech transcription journal: engine identity and per-source records.
+    #[serde(default)]
+    pub transcription: Option<crate::transcript::Transcription>,
     pub export: Option<ExportRecord>,
     pub shards: Vec<Shard>,
     pub history: Vec<Event>,

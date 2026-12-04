@@ -223,6 +223,7 @@ impl VisionProvider for ObserveThenPropose {
                     reason: "Synthetic pattern in the submitted sample".into(),
                     uncertainty: "SIMULATED provider, no real semantic validation".into(),
                     evidence_ids: vec![sample.id.clone()],
+                    transcript_citation: None,
                 }],
                 summary: "SIMULATED parallel observation fixture".into(),
             }
@@ -245,6 +246,7 @@ impl VisionProvider for ObserveThenPropose {
                 status: "received".into(),
                 decision: Some(decision),
                 error: None,
+                transcripts: vec![],
             },
         })
     }

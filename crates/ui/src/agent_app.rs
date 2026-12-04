@@ -6,14 +6,20 @@ use eframe::egui::{self, RichText};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use video_agent::transcript::{
+    self, ModelSpec, ModelState, TimestampGranularity, TranscriptStatus,
+};
 use video_agent::{
-    AudioPolicy, CancelToken, Clip, EditPlan, Limits, OpenAiVision, Task, TaskStatus,
-    VisionProvider, Workspace,
+    AudioPolicy, CancelToken, Clip, EditPlan, Limits, OpenAiVision, Task, TaskStatus, Transcript,
+    VisionProvider, WhisperCli, Workspace,
 };
 
 use crate::theme::{self, Icon, Tone};
+use video_agent::text_cut::{self, FrameGrid};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
@@ -32,6 +38,7 @@ enum JobResult {
         task: Box<Task>,
     },
     Player(Child, String),
+    ModelReady(String),
     SmartFeedback {
         path: PathBuf,
         task: Box<Task>,
@@ -82,6 +89,28 @@ pub struct VideoAgentApp {
     smart_upload_consent: bool,
     smart_report: Option<video_agent::smart_feedback::SmartReport>,
     capture: Option<crate::capture::Capture>,
+    speech_model: &'static str,
+    speech_language: String,
+    download_consent: bool,
+    download_progress: Arc<AtomicU64>,
+    whisper_found: bool,
+    transcripts: Vec<Transcript>,
+    transcript_error: Option<String>,
+    /// Clip whose transcript is open for cutting by text.
+    text_cut_clip: Option<String>,
+    /// Selected words (inclusive) in that clip's source transcript.
+    word_selection: Option<(usize, usize)>,
+    /// Frame grids probed per source digest, so a source is probed once.
+    frame_grids: HashMap<String, Result<FrameGrid, String>>,
+    text_cut_message: Option<String>,
+}
+
+/// What the user did in a clip's transcript panel.
+enum TextAction {
+    Select { word: usize, extend: bool },
+    Keep { first: usize, last: usize },
+    Delete { first: usize, last: usize },
+    Clear,
 }
 
 impl VideoAgentApp {
@@ -116,6 +145,17 @@ impl VideoAgentApp {
             smart_upload_consent: false,
             smart_report: None,
             capture: crate::capture::Capture::from_env(),
+            speech_model: transcript::DEFAULT_MODEL_ID,
+            speech_language: "auto".into(),
+            download_consent: false,
+            download_progress: Arc::new(AtomicU64::new(0)),
+            whisper_found: false,
+            transcripts: Vec::new(),
+            transcript_error: None,
+            text_cut_clip: None,
+            word_selection: None,
+            frame_grids: HashMap::new(),
+            text_cut_message: None,
         };
         app.refresh_provider();
         if let Some(path) = workspace {
@@ -223,7 +263,25 @@ impl VideoAgentApp {
             Page::Observe
         };
         self.notice = format!("Task {} · {}", task.id, task_status_label(&task));
+        self.load_transcripts(&task);
         self.task = Some(task);
+    }
+
+    /// Small content-addressed files; read here so the panel never re-reads per frame.
+    fn load_transcripts(&mut self, task: &Task) {
+        if let Some(engine) = task.transcription.as_ref().map(|t| &t.engine) {
+            if let Ok(spec) = ModelSpec::find(&engine.model_id) {
+                self.speech_model = spec.id;
+            }
+            self.speech_language = engine.language.clone();
+        }
+        let (transcripts, error) = match self.task_dir.as_deref().map(Workspace::read_transcripts) {
+            Some(Ok(transcripts)) => (transcripts, None),
+            Some(Err(error)) => (Vec::new(), Some(error.to_string())),
+            None => (Vec::new(), None),
+        };
+        self.transcripts = transcripts;
+        self.transcript_error = error;
     }
 
     fn poll_job(&mut self, ctx: &egui::Context) {
@@ -257,6 +315,10 @@ impl VideoAgentApp {
                     self.player = Some(child);
                     self.notice = message;
                 }
+                JobResult::ModelReady(message) => {
+                    self.download_consent = false;
+                    self.notice = message;
+                }
                 JobResult::SmartFeedback {
                     path,
                     task,
@@ -284,6 +346,7 @@ impl VideoAgentApp {
                         if !self.dirty {
                             self.draft = task.plan.clone();
                         }
+                        self.load_transcripts(&task);
                         self.task = Some(*task);
                     }
                 }
@@ -317,6 +380,7 @@ impl VideoAgentApp {
     }
 
     fn refresh_provider(&mut self) {
+        self.whisper_found = transcript::find_whisper_cli().is_ok();
         match OpenAiVision::from_env(&self.limits) {
             Ok(provider) => {
                 self.provider_ready = provider.ready();
@@ -972,6 +1036,240 @@ impl VideoAgentApp {
         }
     }
 
+    fn speech_panel(&mut self, ui: &mut egui::Ui, task: &Task) {
+        card(ui, |ui| {
+            ui.label(
+                RichText::new("Speech transcript · local")
+                    .strong()
+                    .color(theme::accent()),
+            );
+            ui.label("Speech is recognized on this computer by whisper.cpp. Audio is never uploaded. Transcript text reaches the vision model only if you grant the cloud consent below, whose wording names it.");
+            let locked = task.transcription.is_some();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Model");
+                let current = ModelSpec::find(self.speech_model).ok();
+                ui.add_enabled_ui(!locked && self.job.is_none(), |ui| {
+                    egui::ComboBox::from_id_source("agent_speech_model")
+                        .selected_text(current.map_or("unknown".into(), |m| {
+                            format!("{} · {}", m.id, m.size_label())
+                        }))
+                        .show_ui(ui, |ui| {
+                            for model in transcript::MODELS {
+                                let present = transcript::model_state(model) == ModelState::Present;
+                                let label = format!(
+                                    "{} · {} · {}{}",
+                                    model.id,
+                                    model.language_label(),
+                                    model.size_label(),
+                                    if present { " · downloaded" } else { "" }
+                                );
+                                if ui
+                                    .selectable_value(&mut self.speech_model, model.id, label)
+                                    .changed()
+                                {
+                                    self.download_consent = false;
+                                }
+                            }
+                        });
+                });
+                if current.is_some_and(|m| !m.english_only) {
+                    ui.label("Language");
+                    ui.add_enabled(
+                        !locked,
+                        egui::TextEdit::singleline(&mut self.speech_language).desired_width(48.0),
+                    );
+                }
+                if locked {
+                    ui.label(
+                        RichText::new("Fixed for this task so every source uses the same engine.")
+                            .small()
+                            .color(theme::muted()),
+                    );
+                }
+            });
+            let Ok(spec) = ModelSpec::find(self.speech_model) else {
+                return;
+            };
+            let state = transcript::model_state(spec);
+            match state {
+                ModelState::Present => {}
+                ModelState::Unexpected => {
+                    ui.label(RichText::new(format!("A file with an unexpected size is at the {} model location. It is not used or replaced; remove it to download again.", spec.id)).color(theme::danger()));
+                }
+                ModelState::Missing => {
+                    let downloading = self
+                        .job
+                        .as_ref()
+                        .is_some_and(|job| job.label.starts_with("Downloading"));
+                    ui.add_enabled(
+                        self.job.is_none(),
+                        theme::Checkbox::new(
+                            &mut self.download_consent,
+                            format!(
+                                "Download {} ({}, {} bytes) from huggingface.co, check its SHA-256 and keep it in this app's data folder.",
+                                spec.file_name,
+                                spec.size_label(),
+                                spec.size_bytes
+                            ),
+                        ),
+                    );
+                    if downloading {
+                        let done = self.download_progress.load(Ordering::Relaxed);
+                        ui.add(
+                            egui::ProgressBar::new(done as f32 / spec.size_bytes as f32)
+                                .text(format!("{:.1} / {}", done as f64 / 1e6, spec.size_label())),
+                        );
+                    }
+                    if ui
+                        .add_enabled(
+                            self.job.is_none() && self.download_consent,
+                            egui::Button::new(format!("Download {} model", spec.id)),
+                        )
+                        .clicked()
+                    {
+                        let progress = self.download_progress.clone();
+                        progress.store(0, Ordering::Relaxed);
+                        let consent = transcript::DownloadConsent::for_model(spec);
+                        self.start_job(
+                            &format!("Downloading speech model {}", spec.id),
+                            move |cancel| {
+                                let path = transcript::download_model(
+                                    spec,
+                                    &consent,
+                                    &cancel,
+                                    &|done, _| {
+                                        progress.store(done, Ordering::Relaxed);
+                                    },
+                                )
+                                .map_err(|e| e.to_string())?;
+                                Ok(JobResult::ModelReady(format!(
+                                    "Speech model {} downloaded and SHA-256 verified: {}",
+                                    spec.id,
+                                    theme::display_path(&path)
+                                )))
+                            },
+                        );
+                    }
+                }
+            }
+            if !self.whisper_found {
+                ui.label(RichText::new("whisper-cli was not found. Install whisper.cpp (for example `brew install whisper-cpp`) or set VIDEO_AGENT_WHISPER_CLI to its absolute path, then reload.").color(theme::warning()));
+            }
+            let audio_sources = task.assets.iter().filter(|a| a.has_audio).count();
+            let done = task.transcription.as_ref().map_or(0, |t| t.records.len());
+            let complete = done == task.assets.len();
+            let enabled = self.can_run_task()
+                && self.whisper_found
+                && state == ModelState::Present
+                && task.status != TaskStatus::Stale
+                && !complete;
+            let label = if done == 0 {
+                "Transcribe speech locally".to_string()
+            } else if complete {
+                "Transcripts complete".to_string()
+            } else {
+                format!(
+                    "Resume transcription ({done}/{} sources done)",
+                    task.assets.len()
+                )
+            };
+            ui.horizontal(|ui| {
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    let model = spec.id;
+                    let language = self.speech_language.clone();
+                    self.workspace_job(
+                        "Transcribing speech locally (whisper.cpp)",
+                        move |workspace, cancel| {
+                            let engine = WhisperCli::locate(model, Some(&language), &cancel)?;
+                            workspace.transcribe(&engine, &cancel)
+                        },
+                    );
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{audio_sources} of {} source(s) have audio",
+                        task.assets.len()
+                    ))
+                    .small()
+                    .color(theme::muted()),
+                );
+            });
+            if let Some(error) = &self.transcript_error {
+                ui.label(
+                    RichText::new(format!(
+                        "Saved transcript failed verification and is not used: {error}"
+                    ))
+                    .color(theme::danger()),
+                );
+            }
+            for record in task.transcription.iter().flat_map(|t| &t.records) {
+                let name = task
+                    .assets
+                    .iter()
+                    .find(|a| a.id == record.source_id)
+                    .map_or(record.source_id.clone(), |a| file_name(&a.path));
+                let detail = match record.status {
+                    TranscriptStatus::NoAudio => "no audio stream".to_string(),
+                    TranscriptStatus::Complete => format!(
+                        "{} word unit(s) · {} timing",
+                        record.word_count,
+                        match record.granularity {
+                            Some(TimestampGranularity::Word) => "word-level",
+                            _ => "segment-level",
+                        }
+                    ),
+                };
+                ui.label(RichText::new(format!("{name} · {detail}")).small().strong());
+            }
+            if let Some(engine) = task.transcription.as_ref().map(|t| &t.engine) {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {} · model {} · language {}",
+                        engine.backend,
+                        engine.version.as_deref().unwrap_or(""),
+                        engine.model_id,
+                        engine.language
+                    ))
+                    .small()
+                    .color(theme::muted()),
+                );
+            }
+            for transcript in &self.transcripts {
+                let name = task
+                    .assets
+                    .iter()
+                    .find(|a| a.id == transcript.source_id)
+                    .map_or(transcript.source_id.clone(), |a| file_name(&a.path));
+                egui::CollapsingHeader::new(format!("Transcript · {name}"))
+                    .id_source(("agent_transcript", &transcript.source_id))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .id_source(("agent_transcript_scroll", &transcript.source_id))
+                            .show(ui, |ui| {
+                                for segment in &transcript.segments {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(timecode(segment.start_ms))
+                                                .small()
+                                                .monospace()
+                                                .color(theme::muted()),
+                                        );
+                                        ui.label(&segment.text);
+                                    });
+                                }
+                                if transcript.segments.is_empty() {
+                                    ui.label(
+                                        RichText::new("No speech was recognized.")
+                                            .color(theme::muted()),
+                                    );
+                                }
+                            });
+                    });
+            }
+        });
+    }
+
     fn observe_page(&mut self, ui: &mut egui::Ui) {
         let Some(task) = self.task.clone() else {
             return;
@@ -1000,19 +1298,24 @@ impl VideoAgentApp {
             ));
         });
         ui.add_space(8.0);
+        self.speech_panel(ui, &task);
+        ui.add_space(8.0);
         card(ui, |ui| {
             ui.label(
                 RichText::new("Cloud boundary")
                     .strong()
                     .color(theme::accent()),
             );
-            ui.label("OpenAI receives your request, opaque source IDs, source durations, sample timestamps and the sampled JPEG images. It may request additional samples within this task's frame and call caps. Original video files, source audio and local paths are not uploaded.");
+            ui.label("OpenAI receives your request, opaque source IDs, source durations, sample timestamps, the sampled JPEG images and, once transcribed, the text and word timestamps of this task's local speech transcripts. It may request additional samples within this task's frame and call caps. Original video files, source audio and local paths are not uploaded.");
+            if task.cloud_consent && !task.consent_covers_transcript {
+                ui.label(RichText::new("Your saved consent predates transcript sharing and covers frames only. Untick and tick again to include transcript text.").small().color(theme::warning()));
+            }
             let changed = ui
                 .add_enabled(
                     self.can_run_task(),
                     theme::Checkbox::new(
                         &mut self.consent,
-                        "I am allowed to share these sampled images and this request with OpenAI.",
+                        "I am allowed to share these sampled images, this task's transcript text and this request with OpenAI.",
                     ),
                 )
                 .changed();
@@ -1134,6 +1437,96 @@ impl VideoAgentApp {
         self.audit_trail(ui, &task);
     }
 
+    /// Probe a source's frame grid once per source digest (bounded ffprobe).
+    fn frame_grid(&mut self, asset: &video_agent::Asset, task: &Task) -> Result<FrameGrid, String> {
+        self.frame_grids
+            .entry(asset.sha256.clone())
+            .or_insert_with(|| {
+                FrameGrid::probe(
+                    asset,
+                    &CancelToken::default(),
+                    Duration::from_secs(task.limits.process_timeout_secs.min(15)),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .clone()
+    }
+
+    /// Apply a transcript-panel action to the draft. Returns true when the
+    /// draft changed; saving it later revokes any approval.
+    fn apply_text_action(
+        &mut self,
+        task: &Task,
+        plan: &mut EditPlan,
+        index: usize,
+        action: TextAction,
+    ) -> bool {
+        let Some(clip) = plan.clips.get(index).cloned() else {
+            return false;
+        };
+        let (first, last, keep) = match action {
+            TextAction::Select { word, extend } => {
+                self.word_selection = Some(match self.word_selection {
+                    Some((anchor, _)) if extend => (anchor.min(word), anchor.max(word)),
+                    _ => (word, word),
+                });
+                self.text_cut_message = None;
+                return false;
+            }
+            TextAction::Clear => {
+                self.word_selection = None;
+                self.text_cut_message = None;
+                return false;
+            }
+            TextAction::Keep { first, last } => (first, last, true),
+            TextAction::Delete { first, last } => (first, last, false),
+        };
+        let Some(transcript) = self
+            .transcripts
+            .iter()
+            .find(|t| t.source_id == clip.source_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(asset) = task.assets.iter().find(|a| a.id == clip.source_id) else {
+            return false;
+        };
+        let grid = match self.frame_grid(asset, task) {
+            Ok(grid) => grid,
+            Err(error) => {
+                self.text_cut_message = Some(format!("Cannot read the source frame rate: {error}"));
+                return false;
+            }
+        };
+        let result = if keep {
+            text_cut::keep_words(plan, &clip.id, &transcript, grid, first, last, &task.limits)
+        } else {
+            text_cut::delete_words(plan, &clip.id, &transcript, grid, first, last)
+        };
+        match result {
+            Ok(cut) => {
+                self.word_selection = None;
+                self.text_cut_message = Some(match cut.split_clip_id {
+                    Some(id) => format!(
+                        "Split: this clip now ends at {}; the rest is the new clip {id}. Save to keep it.",
+                        timecode(cut.end_ms)
+                    ),
+                    None => format!(
+                        "In/out set to {} → {} on the source frame grid. Save to keep it.",
+                        timecode(cut.start_ms),
+                        timecode(cut.end_ms)
+                    ),
+                });
+                true
+            }
+            Err(error) => {
+                self.text_cut_message = Some(error.to_string());
+                false
+            }
+        }
+    }
+
     fn edit_page(&mut self, ui: &mut egui::Ui) {
         let Some(task) = self.task.clone() else {
             return;
@@ -1177,9 +1570,30 @@ impl VideoAgentApp {
         let mut delete = None;
         let mut swap = None;
         let mut play = None;
+        let mut toggle_text: Option<String> = None;
+        let mut text_action: Option<(usize, TextAction)> = None;
         for index in 0..plan.clips.len() {
             let clip = &mut plan.clips[index];
             let source = task.assets.iter().find(|asset| asset.id == clip.source_id);
+            let quote = video_agent::workflow::cited_quote(&task, &self.transcripts, clip);
+            let has_transcript = self
+                .transcripts
+                .iter()
+                .any(|t| t.source_id == clip.source_id);
+            let text_open =
+                has_transcript && self.text_cut_clip.as_deref() == Some(clip.id.as_str());
+            let text_panel = if text_open {
+                let grid = source.map(|asset| self.frame_grid(asset, &task));
+                self.transcripts
+                    .iter()
+                    .find(|t| t.source_id == clip.source_id)
+                    .cloned()
+                    .map(|t| (t, grid))
+            } else {
+                None
+            };
+            let selection = self.word_selection;
+            let text_message = self.text_cut_message.clone();
             ui.push_id(clip.id.clone(), |ui| {
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1220,6 +1634,43 @@ impl VideoAgentApp {
                                     .color(theme::muted()),
                             );
                             ui.label(&clip.reason);
+                            match &quote {
+                                Some(Ok(quote)) => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Says “{}”",
+                                            shorten(&quote.text, 400)
+                                        ))
+                                        .italics(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Cited transcript words {}–{} · {} → {} · local speech recognition, may contain errors",
+                                            quote.first_word,
+                                            quote.last_word,
+                                            timecode(quote.start_ms),
+                                            timecode(quote.end_ms)
+                                        ))
+                                        .small()
+                                        .color(theme::muted()),
+                                    );
+                                    if !quote.inside_clip {
+                                        ui.label(
+                                            RichText::new("Some cited words now fall outside this clip's in/out points.")
+                                                .small()
+                                                .color(theme::warning()),
+                                        );
+                                    }
+                                }
+                                Some(Err(problem)) => {
+                                    ui.label(
+                                        RichText::new(format!("Cited quote unavailable: {problem}. Re-run transcription."))
+                                            .small()
+                                            .color(theme::warning()),
+                                    );
+                                }
+                                None => {}
+                            }
                             ui.label(
                                 RichText::new(format!("Uncertainty: {}", clip.uncertainty))
                                     .small()
@@ -1286,6 +1737,28 @@ impl VideoAgentApp {
                                 timecode(clip.end_ms)
                             ));
                         });
+                        if has_transcript
+                            && ui
+                                .add_enabled(
+                                    self.can_run_task(),
+                                    egui::SelectableLabel::new(text_open, "Cut by text"),
+                                )
+                                .clicked()
+                        {
+                            toggle_text = Some(clip.id.clone());
+                        }
+                        if let Some((transcript, grid)) = &text_panel {
+                            if let Some(action) = text_cut_panel(
+                                ui,
+                                transcript,
+                                clip,
+                                grid.as_ref(),
+                                selection,
+                                text_message.as_deref(),
+                            ) {
+                                text_action = Some((index, action));
+                            }
+                        }
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(index > 0, egui::Button::new("Move earlier"))
@@ -1310,6 +1783,14 @@ impl VideoAgentApp {
                 });
             });
             ui.add_space(8.0);
+        }
+        if let Some(id) = toggle_text {
+            self.text_cut_clip = (self.text_cut_clip.as_deref() != Some(id.as_str())).then_some(id);
+            self.word_selection = None;
+            self.text_cut_message = None;
+        }
+        if let Some((index, action)) = text_action {
+            changed |= self.apply_text_action(&task, &mut plan, index, action);
         }
         if let Some(index) = delete {
             plan.clips.remove(index);
@@ -1585,7 +2066,7 @@ impl VideoAgentApp {
                         source_id: source.id.clone(), start_ms: start, end_ms: end,
                         reason: "MANUAL: selected by the user; not a model recommendation.".into(),
                         uncertainty: "Human-selected interval. No claim of AI observation outside recorded samples.".into(),
-                        evidence_ids: Vec::new(), human_modified: true,
+                        evidence_ids: Vec::new(), human_modified: true, citation: None,
                     });
                     *changed = true;
                 }
@@ -1784,6 +2265,12 @@ impl eframe::App for VideoAgentApp {
                 };
                 if let (Some(page), true) = (page, self.task.is_some()) {
                     self.page = page;
+                    if page == Page::Edit && self.text_cut_clip.is_none() {
+                        if let Some((clip, selection)) = crate::capture::Capture::text_cut() {
+                            self.text_cut_clip = Some(clip);
+                            self.word_selection = selection;
+                        }
+                    }
                 }
             }
             capture.update_when(ctx, ready);
@@ -2176,6 +2663,121 @@ fn read_thumbnail(path: &Path) -> std::result::Result<image::DynamicImage, Strin
         .decode()
         .map_err(|error| format!("Preview unavailable: {error}"))
 }
+/// A clip's transcript as clickable words, sentence by sentence, around the
+/// clip. Click a word to select it, shift-click to extend the selection.
+fn text_cut_panel(
+    ui: &mut egui::Ui,
+    transcript: &Transcript,
+    clip: &Clip,
+    grid: Option<&Result<FrameGrid, String>>,
+    selection: Option<(usize, usize)>,
+    message: Option<&str>,
+) -> Option<TextAction> {
+    let mut action = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        match grid {
+            Some(Ok(grid)) => {
+                ui.label(
+                    RichText::new(format!(
+                        "Click a word, shift-click another to select a span. Cuts land on this source's {:.3} fps frame grid{}. Edits change the draft; saving revokes confirmation.",
+                        grid.fps(),
+                        if grid.variable { " (variable frame rate: nominal grid, may be off by a frame)" } else { "" }
+                    ))
+                    .small()
+                    .color(theme::muted()),
+                );
+            }
+            Some(Err(error)) => {
+                ui.colored_label(theme::danger(), format!("Cannot cut by text: {error}"));
+                return;
+            }
+            None => return,
+        }
+        // Sentences overlapping the clip, plus one on each side for context.
+        let sentences = text_cut::sentences(transcript);
+        let overlaps = |&(first, last): &(usize, usize)| {
+            transcript.words[first].start_ms < clip.end_ms && transcript.words[last].end_ms > clip.start_ms
+        };
+        let Some(from) = sentences.iter().position(overlaps) else {
+            ui.label(RichText::new("No transcribed speech inside this clip.").small().color(theme::muted()));
+            return;
+        };
+        let to = sentences.iter().rposition(overlaps).unwrap_or(from);
+        let shown = &sentences[from.saturating_sub(1)..(to + 2).min(sentences.len())];
+        let shift = ui.input(|input| input.modifiers.shift);
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            // Near the window bottom egui would shrink it to 64 pt and clip a row.
+            .min_scrolled_height(160.0)
+            .id_source("text-cut").show(ui, |ui| {
+            for &(first, last) in shown {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.label(RichText::new(timecode(transcript.words[first].start_ms)).small().monospace().color(theme::muted()));
+                    for index in first..=last {
+                        let word = &transcript.words[index];
+                        let inside = word.start_ms >= clip.start_ms && word.end_ms <= clip.end_ms;
+                        let selected = selection.is_some_and(|(a, b)| (a..=b).contains(&index));
+                        let text = if inside {
+                            RichText::new(&word.text)
+                        } else {
+                            RichText::new(&word.text).color(theme::muted())
+                        };
+                        if ui
+                            .selectable_label(selected, text)
+                            .on_hover_text(format!(
+                                "Word {index} · {} → {}",
+                                timecode(word.start_ms),
+                                timecode(word.end_ms)
+                            ))
+                            .clicked()
+                        {
+                            action = Some(TextAction::Select { word: index, extend: shift });
+                        }
+                    }
+                    let in_clip = overlaps(&(first, last));
+                    if ui
+                        .add_enabled(in_clip, egui::Button::new(RichText::new("Delete sentence").small()))
+                        .on_hover_text("Remove this sentence from the clip: trims a head or tail, splits the clip in the middle")
+                        .clicked()
+                    {
+                        action = Some(TextAction::Delete { first, last });
+                    }
+                });
+            }
+        });
+        if let Some((first, last)) = selection {
+            ui.label(format!(
+                "Selected words {first}–{last}: “{}”",
+                shorten(&transcript.quote(first, last + 1).unwrap_or_default(), 200)
+            ));
+            ui.horizontal(|ui| {
+                if ui.button("Set in/out to selection").clicked() {
+                    action = Some(TextAction::Keep { first, last });
+                }
+                if ui.button("Delete selection").clicked() {
+                    action = Some(TextAction::Delete { first, last });
+                }
+                if ui.button("Clear").clicked() {
+                    action = Some(TextAction::Clear);
+                }
+            });
+        }
+        if let Some(message) = message {
+            ui.label(RichText::new(message).small().color(theme::accent()));
+        }
+    });
+    action
+}
+
+/// At most `limit` characters, cut on a character boundary with an ellipsis.
+fn shorten(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
 fn timecode(milliseconds: u64) -> String {
     format!(
         "{:02}:{:02}:{:02}.{:03}",
@@ -2196,6 +2798,7 @@ fn status_label(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Created => "Sources inspected",
         TaskStatus::Sampling => "Sampling in progress",
+        TaskStatus::Transcribing => "Local transcription in progress / resumable",
         TaskStatus::AwaitingConsent => "Ready for observation / consent",
         TaskStatus::Analyzing => "Model observation in progress",
         TaskStatus::Review => "Awaiting human review",
@@ -2259,6 +2862,7 @@ mod tests {
             uncertainty: "Not evaluated".into(),
             evidence_ids: vec![],
             human_modified: true,
+            citation: None,
         });
         assert!(!smart_run_allowed(&task, false, false, false));
         assert!(!smart_run_allowed(&task, false, false, true));
@@ -2339,6 +2943,143 @@ mod tests {
         assert_eq!(seconds_to_ms(-0.1), None);
     }
 
+    /// A task with one 10 s source and one clip over its speech, plus the
+    /// source's simulated transcript: "One two three. Four five six. Seven
+    /// eight nine." as nine 1 s words.
+    fn speech_fixture() -> (Task, Transcript) {
+        use video_agent::transcript::{simulated_transcript, SimulatedSpeech, SpeechEngine};
+        let mut task = task_snapshot();
+        task.assets.push(video_agent::Asset {
+            id: "source-1".into(),
+            path: "unit-test-not-read".into(),
+            sha256: "ab".repeat(32),
+            size: 1,
+            modified_ns: 0,
+            duration_ms: 10_000,
+            width: 16,
+            height: 16,
+            has_audio: true,
+        });
+        task.plan.as_mut().unwrap().clips.push(Clip {
+            id: "clip-1".into(),
+            source_id: "source-1".into(),
+            start_ms: 0,
+            end_ms: 9000,
+            reason: "MANUAL: unit test".into(),
+            uncertainty: "Unit test".into(),
+            evidence_ids: vec![],
+            human_modified: true,
+            citation: None,
+        });
+        let engine = SimulatedSpeech::new(vec![]);
+        let transcript = Transcript::from_raw(
+            &task.assets[0],
+            engine.identity(),
+            simulated_transcript("One two three. Four five six. Seven eight nine.", 0, 9000),
+        )
+        .unwrap();
+        (task, transcript)
+    }
+
+    #[test]
+    fn transcript_panel_renders_without_acting_on_its_own() {
+        let (task, transcript) = speech_fixture();
+        let clip = task.plan.as_ref().unwrap().clips[0].clone();
+        let grid = FrameGrid::new(25, 1, false).unwrap();
+        for (grid, selection) in [
+            (Ok(grid), None),
+            (Ok(grid), Some((3, 5))),
+            (Err("no video stream".to_string()), Some((3, 5))),
+        ] {
+            let ctx = egui::Context::default();
+            let mut action = Some(TextAction::Clear);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    action = text_cut_panel(
+                        ui,
+                        &transcript,
+                        &clip,
+                        Some(&grid),
+                        selection,
+                        Some("note"),
+                    );
+                });
+            });
+            assert!(action.is_none());
+        }
+    }
+
+    #[test]
+    fn transcript_actions_select_words_and_cut_only_the_draft() {
+        let (task, transcript) = speech_fixture();
+        let mut app = VideoAgentApp::new(None);
+        app.transcripts = vec![transcript];
+        // Never probe the unit-test path: seed this source's 25 fps grid.
+        app.frame_grids
+            .insert("ab".repeat(32), Ok(FrameGrid::new(25, 1, false).unwrap()));
+        let mut draft = task.plan.clone().unwrap();
+        assert!(!app.apply_text_action(
+            &task,
+            &mut draft,
+            0,
+            TextAction::Select {
+                word: 5,
+                extend: false
+            }
+        ));
+        assert!(!app.apply_text_action(
+            &task,
+            &mut draft,
+            0,
+            TextAction::Select {
+                word: 3,
+                extend: true
+            }
+        ));
+        assert_eq!(app.word_selection, Some((3, 5)));
+        // Delete the middle sentence: the draft splits, the saved plan does not.
+        assert!(app.apply_text_action(
+            &task,
+            &mut draft,
+            0,
+            TextAction::Delete { first: 3, last: 5 }
+        ));
+        assert_eq!(draft.clips.len(), 2);
+        assert_eq!((draft.clips[0].start_ms, draft.clips[0].end_ms), (0, 3000));
+        assert_eq!(
+            (draft.clips[1].start_ms, draft.clips[1].end_ms),
+            (6000, 9000)
+        );
+        assert_eq!(task.plan.as_ref().unwrap().clips.len(), 1);
+        assert!(app.word_selection.is_none());
+        assert!(app.text_cut_message.as_deref().unwrap().contains("Split"));
+        // Set in/out to "two three."
+        assert!(app.apply_text_action(
+            &task,
+            &mut draft,
+            0,
+            TextAction::Keep { first: 1, last: 2 }
+        ));
+        assert_eq!(
+            (draft.clips[0].start_ms, draft.clips[0].end_ms),
+            (1000, 3000)
+        );
+        // An invalid edit changes nothing and says why.
+        let before = draft.clone();
+        assert!(!app.apply_text_action(
+            &task,
+            &mut draft,
+            0,
+            TextAction::Delete { first: 6, last: 8 }
+        ));
+        assert_eq!(draft, before);
+        assert!(app
+            .text_cut_message
+            .as_deref()
+            .unwrap()
+            .contains("not inside"));
+    }
+
     fn task_snapshot() -> Task {
         Task {
             schema_version: 1,
@@ -2362,6 +3103,8 @@ mod tests {
             limits: Limits::default(),
             usage: video_agent::Usage::default(),
             cloud_consent: false,
+            consent_covers_transcript: false,
+            transcription: None,
             export: None,
             shards: Vec::new(),
             history: Vec::new(),

@@ -176,6 +176,7 @@ pub(crate) fn read(root: &Path) -> Result<Task> {
             return Err(invalid("Task samples lack verified decoded-frame timecodes from this release candidate; recreate this pre-release task before model use"));
         }
     }
+    crate::transcript::validate_transcription(root, &task)?;
     crate::execution::apply_snapshot(root, &mut task)?;
     Ok(task)
 }

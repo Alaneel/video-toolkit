@@ -47,10 +47,79 @@ Prompt `video-agent-vision-v4` explicitly supplies per-clip and total duration b
 
 All locally observed frames stay in the task, but each new model request uses at most **16 images**. When there are more, a deterministic, semantic-free policy allocates slots across sources with observations and selects evenly spaced actual timestamps, including each source's endpoints. Smaller sets retain their original order. This bounds repeated context without lowering the image allowance or enlarging the task's token/cost budget. The per-call `sample_ids` record identifies the actual subset; saved but unsent frames cannot support that call's proposal. This is not a memory of an unseen image or complete-video understanding.
 
+## Local speech transcription (optional)
+
+The Agent can hear what is said, not only see sampled frames. Transcription runs **on this computer** with [whisper.cpp](https://github.com/ggml-org/whisper.cpp)'s `whisper-cli`; audio is never uploaded. Install it separately, like FFmpeg (`brew install whisper-cpp` on macOS), or set `VIDEO_AGENT_WHISPER_CLI` to an absolute path. It is an external, separately licensed (MIT) tool and is not bundled.
+
+**Model files are never bundled.** The desktop **Speech transcript · local** card and `agent-task models` list the supported ggml models with their exact byte sizes. A model is downloaded only after you tick a consent box that names that model's file, decimal size and byte count, or pass the exact byte count on the command line:
+
+```sh
+./target/release/video-toolkit agent-task models
+./target/release/video-toolkit agent-task download-model --model base.en --accept-download-bytes 147964211
+./target/release/video-toolkit agent-task transcribe /path/to/task --model base.en
+./target/release/video-toolkit agent-task transcript /path/to/task
+```
+
+| Model | Languages | Size |
+| --- | --- | --- |
+| `tiny.en` / `tiny` | English / multilingual | 77.7 MB |
+| `base.en` (default) / `base` | English / multilingual | 148.0 MB |
+| `small.en` / `small` | English / multilingual | 487.6 MB |
+
+Downloads come only from `huggingface.co/ggerganov/whisper.cpp` at the pinned commit `5359861c739e955e79d9a303bcbc70fb988958b1`, over verified TLS, with redirects limited to Hugging Face hosts. The size and SHA-256 are checked while streaming, before a no-clobber publication into the application data directory (`~/Library/Application Support/Video Toolkit/models/whisper` on macOS, `%LOCALAPPDATA%\Video Toolkit\models\whisper` on Windows, `$XDG_DATA_HOME/video-toolkit/models/whisper` elsewhere; `VIDEO_AGENT_MODEL_DIR` overrides it). A small provenance file records the URL, revision, digest and consent. A file of the wrong size is never used or replaced. Every transcription re-verifies the model and `whisper-cli` binary digests first.
+
+The stage extracts each audio-bearing source's first audio stream to 16 kHz mono PCM with FFmpeg, then runs a fixed `whisper-cli -nfa --dtw <model> -ojf` command with no shell and no model-chosen arguments. Word times come from whisper.cpp's DTW token alignment (`t_dtw`), using the alignment heads preset for the chosen model; DTW needs flash attention off. Adjacent sub-word tokens are merged into words, and scripts written without spaces keep one unit per token. A word starts at its first token's DTW time and ends where the next word starts, or 1.5 s later, whichever is first; a segment spans its words. The transcript records this as `word_timing: "dtw:<model>"`. A `whisper-cli` build that reports no DTW times is refused rather than timed another way. Times are clamped to the source and normalized to be monotonic.
+
+Whisper's plain decoder timestamps are not used. In a development run they stretched an eight-word sentence spoken in 2.4 s across 10.5 s of following film audio, so a text cut that kept five words still exported all eight. DTW times placed the same words within about 0.1 s of the narration, and the re-run cut matched its words. DTW is still not a forced alignment: one of eight narrated lines in that run started about 1 s early. Treat a cut as a starting point and listen to it. English-only models always use `en`; multilingual models take `auto` or a two- or three-letter language code.
+
+Transcripts are content-addressed task files, `transcripts/<source-id>-<sha256>.json`, published without overwriting. Each record in `task.json` binds a file to its digest, source hash, engine and model. Every read checks the digest, the source and engine binding and the transcript's structure. The stage uses the same execution clock, process timeouts and cancellation as sampling. Cancel kills the running child; finished sources stay recorded and are skipped on resume. A transcript published just before an interruption is verified and adopted instead of being recognized again. A missing or altered file is dropped from the journal and transcribed again; an altered file at its own content address is moved aside, not overwritten. A task keeps one engine and model; to use another, create a new task. Sources without audio are recorded as such. The limit is four hours per source, within the task's process timeout (default 120 seconds, adjustable per task).
+
+**Cloud boundary.** Transcript text and word timestamps go to the vision model only under the same explicit cloud consent that covers frames, and only if that consent was granted under the current wording, which names transcript text. A task consented before this wording existed is treated as frame-only until you grant consent again. Revoking consent stops transcript text too.
+
+### Transcript-aware planning
+
+With that consent, `agent-task analyze` and the desktop **Analyze** step send each transcript alongside the frames (prompt `video-agent-vision-v6`). Every word is labelled with its index, and with its own start and end times when the request carries at most 800 words. Up to 2,000 words it carries word indices with segment times only. A source whose transcript would push a request past 2,000 words is not sent; the task history records that, and clips from that source need no citation. Source paths, source hashes and engine digests are never part of the request.
+
+Version 6 also lists `optional_speech_windows`: one arithmetic window per transcript segment, from its first word's start to its last word's end, when that fits the clip limits and contains a sample. Like the per-sample windows, these are not relevance labels. They exist because v5 proposals in a development run copied a sample-centred five-second window that cut through the middle of the cited sentence, and both were refused by the inside-the-clip check.
+
+Every proposed clip answers a `transcript_citation` field: the inclusive first and last word it is about, or null. Local checks, not the model, decide whether a proposal is accepted:
+
+- a citation must name words that exist in the transcript that was sent for that clip's source;
+- every cited word must lie wholly inside the clip;
+- a clip that contains a complete transcribed word must cite at least one;
+- a citation for a source whose transcript was not sent is refused.
+
+A refused proposal is recorded and not applied, like any other invalid proposal. The next explicit attempt tells the model only typed facts about it: the cited indices, whether they were in range and inside the clip, and how many complete words the clip contains. The model's prose is never echoed back.
+
+An accepted citation is stored in the plan with the transcript's SHA-256, so the approved digest covers it, and plans without citations keep their earlier JSON and digests. Review shows the quoted words beside each clip with their times. A human trim may leave cited words outside a clip; review then says so, and the citation stays as provenance. People cannot rewrite a model's citation or attach one to a manual clip. If the transcript changes or is no longer valid, the plan no longer validates. `agent-task transcript` also prints `plan_citations` with each clip's quote. Transcripts are machine speech recognition, so a quote can be wrong even when its citation is valid.
+
+### Cut by text
+
+On the review page, **Cut by text** on a clip opens its source transcript around the clip. It shows each sentence in the clip plus one on each side; a sentence ends at terminal punctuation or where whisper.cpp started a new segment. Words inside the clip are shown normally and words outside it are dimmed. Click a word and shift-click another to select a span. Then:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/readme/agent-cut-by-text-dark.png">
+  <img src="../assets/readme/agent-cut-by-text-light.png" alt="A review clip with its Cut by text panel open: three transcript sentences with timecodes, words 18 to 24 selected, the cited quote above with a warning that some cited words now fall outside the clip, and buttons to set in and out points to the selection, delete it, or delete a sentence" width="100%">
+</picture>
+
+- **Set in/out to selection** moves the clip's in point to the start of the frame showing the first selected word, and its out point to the end of the frame showing the last one. A selection shorter than 0.1 s is extended to the next frame boundary past 0.1 s. One longer than the per-clip cap is refused.
+- **Delete selection** or **Delete sentence** removes those words from the clip. Words at the head or tail trim it. Words in the middle split it: the original clip keeps the part before them, with its reason, evidence and citation, and a new clip labelled `MANUAL` holds the part after. A piece shorter than 0.1 s is dropped, and an edit that would leave nothing is refused.
+
+Every cut lands on the source's frame grid. The grid comes from ffprobe's nominal frame rate (`r_frame_rate`) for the first video stream, starting at that stream's first frame. Times count from the start of the file, which is where export seeks from, so a video stream that starts after its audio shifts the whole grid. A boundary is the integer millisecond just at or below a frame's start: a clip that starts there includes that frame and excludes the one before it. At 29.97 fps, for example, the boundaries are 0, 33, 66 and 100 ms. On variable-frame-rate video the average rate differs from the nominal one, so the panel says that cuts follow the nominal grid and may be a frame off.
+
+Text edits change the draft, exactly like dragging in/out points. Saving it with **Save edits · revoke old confirmation** goes through the same revision check: it advances the plan revision, revokes any approval and records a `human_edit` event. The clip is then marked as a human edit. A model citation is kept as provenance; review warns when cited words now fall outside the clip. The same edits are scriptable against the saved plan:
+
+```bash
+./target/release/video-toolkit agent-task cut-text /path/to/task --revision 3 --clip clip-1 --keep-words 12-18
+./target/release/video-toolkit agent-task cut-text /path/to/task --revision 4 --clip clip-1 --delete-words 15-16
+```
+
+`--revision` must be the saved plan's current revision, so an edit based on a stale view is refused. Approve the new revision before exporting.
+
 ## Use the native workflow
 
 1. **Sources & intent:** choose one local video initially, or up to three with the default limit. Choose an independent task-parent directory outside the repository. Enter the desired visual content, approximate duration and budgets. Create a task to probe streams and fingerprint the original without modifying it.
-2. **Observed frames:** generate the local timestamped storyboard. Review what was actually sampled. Grant explicit consent only for footage you may send to OpenAI; this includes bounded follow-up JPEG observations, intent, source IDs, timestamps and dimensions. No original paths, source video or audio are included in the model request. Intent and images can still contain sensitive information.
+2. **Observed frames:** generate the local timestamped storyboard and, optionally, a local speech transcript. Review what was actually sampled. Grant explicit consent only for footage you may send to OpenAI; this includes bounded follow-up JPEG observations, intent, source IDs, timestamps, dimensions and the text of this task's local transcripts with their word timestamps. No original paths, source video or audio are included in the model request. Intent, images and transcript text can still contain sensitive information.
 3. **Ask the vision model:** the real backend can request a bounded interval observation or propose evidence-linked clips. The interface records reasons and uncertainty, requested and returned model IDs, prompt version, sample identities, usage and failure states. It does not claim complete-video or audio understanding. A missing key disables this action; an HTTP/schema/budget error is shown, not replaced by fabricated candidates.
 4. **Human review:** play each clip as it will export (framing, captions and audio), inspect additional local frames, change in/out points, reject clips, change order, or add explicitly human-selected intervals. Save edits, then confirm that exact saved plan. A dirty or subsequently changed plan is not exportable under an old confirmation.
 5. **Result:** export the confirmed plan. Open/play the completed file and use re-check to verify it again. Success requires expected streams/duration and a full decode, not merely a zero exit code or a file on disk.
@@ -78,7 +147,7 @@ Inputs must be ordinary local media files, not network URLs or playlists. The mo
 
 ## State, cancellation and recovery
 
-Each task stores `task.json`, `execution-ledger.json`, `frames/`, `shards/` and `exports/`. Optional feedback adds `previews/`, `preview-trajectory.json`, `feedback-runs/`, `feedback-frames/` and a small head pointer. State includes source SHA256/size/mtime, samples and hashes, consent, model decisions and usage, plan revisions, human provenance, approval digest and export verification. Keep this directory private: it contains source paths, intent, images and records even though it contains no API key.
+Each task stores `task.json`, `execution-ledger.json`, `frames/`, `transcripts/`, `shards/` and `exports/`. Optional feedback adds `previews/`, `preview-trajectory.json`, `feedback-runs/`, `feedback-frames/` and a small head pointer. State includes source SHA256/size/mtime, samples and hashes, transcript digests and engine identity, consent, model decisions and usage, plan revisions, human provenance, approval digest and export verification. Keep this directory private: it contains source paths, intent, images and records even though it contains no API key.
 
 Task writes are atomic and process-locked. Frame/shard publication is journaled before a no-clobber filesystem operation. Reopening validates inputs and reuses completed stages/shards; a changed or missing source makes the task stale and revokes approval and cloud consent. A changed plan needs a fresh confirmation. An already verified export for that plan is rechecked and reused, not duplicated.
 
@@ -109,6 +178,8 @@ cargo test --locked --workspace
 cargo test --locked -p video_agent -- --ignored --test-threads=1 --nocapture
 python3 -m unittest discover -s evals/video-agent -p 'test_*.py' -v
 ```
+
+The ignored `real_whisper_transcribes_synthesized_speech_with_word_timestamps` test needs `whisper-cli`, an already downloaded model (`VIDEO_AGENT_TEST_SPEECH_MODEL`, default `base.en`) and macOS `say`. It never downloads a model. It also cancels a run while `whisper-cli` is working and checks that the process is gone and nothing was recorded. CI skips it because its runners have no whisper.cpp. It also checks that the transcript records DTW word timing and that the last word starts inside the synthesized speech rather than in the silence after it. It has passed locally on macOS Apple Silicon with Homebrew whisper.cpp 1.9.6 and `base.en`; it checks transcription only. A single end-to-end development run with planning, a text cut and export is recorded in [the transcript evidence](../evals/video-agent/results/dev-rabbit-narrated-transcript-20261204.json). Ordinary tests cover transcript storage, resume, cancellation, tamper handling and the whisper JSON parser with a labelled simulated engine, plus the transcript request payload, consent gating, every citation rejection, retry facts, citation provenance under human edits and quotes, with labelled simulated vision and speech. Frame-grid snapping, sentence splitting and text trims and splits have unit tests, and so do the review panel's actions, run headlessly. The ignored `frame_grid_boundaries_match_where_export_seeks_even_when_video_starts_late` test checks, on a 29.97 fps clip and on a copy whose video starts 50 ms late, that seeking to each boundary starts on that frame and seeking 1 ms later starts on the next. The ignored `cut_by_text_snaps_to_the_source_frame_grid_and_needs_fresh_approval` test cuts a real 29.97 fps clip by text with a simulated transcript. It checks that approval is revoked and a stale revision is refused, then approves again and verifies the export.
 
 Scripted providers are labeled simulations. The public-material harness, frozen tasks, interval baseline and human rubric are in [the evaluation guide](../evals/video-agent/README.md). Legal source and attribution are documented there and in [the materials notes](video-agent-materials.md).
 
