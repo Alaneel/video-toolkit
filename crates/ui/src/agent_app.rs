@@ -2265,6 +2265,12 @@ impl eframe::App for VideoAgentApp {
                 };
                 if let (Some(page), true) = (page, self.task.is_some()) {
                     self.page = page;
+                    if page == Page::Edit && self.text_cut_clip.is_none() {
+                        if let Some((clip, selection)) = crate::capture::Capture::text_cut() {
+                            self.text_cut_clip = Some(clip);
+                            self.word_selection = selection;
+                        }
+                    }
                 }
             }
             capture.update_when(ctx, ready);
@@ -2699,7 +2705,11 @@ fn text_cut_panel(
         let to = sentences.iter().rposition(overlaps).unwrap_or(from);
         let shown = &sentences[from.saturating_sub(1)..(to + 2).min(sentences.len())];
         let shift = ui.input(|input| input.modifiers.shift);
-        egui::ScrollArea::vertical().max_height(220.0).id_source("text-cut").show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            // Near the window bottom egui would shrink it to 64 pt and clip a row.
+            .min_scrolled_height(160.0)
+            .id_source("text-cut").show(ui, |ui| {
             for &(first, last) in shown {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;

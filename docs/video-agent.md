@@ -97,6 +97,11 @@ An accepted citation is stored in the plan with the transcript's SHA-256, so the
 
 On the review page, **Cut by text** on a clip opens its source transcript around the clip. It shows each sentence in the clip plus one on each side; a sentence ends at terminal punctuation or where whisper.cpp started a new segment. Words inside the clip are shown normally and words outside it are dimmed. Click a word and shift-click another to select a span. Then:
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/readme/agent-cut-by-text-dark.png">
+  <img src="../assets/readme/agent-cut-by-text-light.png" alt="A review clip with its Cut by text panel open: three transcript sentences with timecodes, words 18 to 24 selected, the cited quote above with a warning that some cited words now fall outside the clip, and buttons to set in and out points to the selection, delete it, or delete a sentence" width="100%">
+</picture>
+
 - **Set in/out to selection** moves the clip's in point to the start of the frame showing the first selected word, and its out point to the end of the frame showing the last one. A selection shorter than 0.1 s is extended to the next frame boundary past 0.1 s. One longer than the per-clip cap is refused.
 - **Delete selection** or **Delete sentence** removes those words from the clip. Words at the head or tail trim it. Words in the middle split it: the original clip keeps the part before them, with its reason, evidence and citation, and a new clip labelled `MANUAL` holds the part after. A piece shorter than 0.1 s is dropped, and an edit that would leave nothing is refused.
 
