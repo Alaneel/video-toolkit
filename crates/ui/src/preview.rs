@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-/// Thumbnail pixels: drawn at 44×32 points, so sharp up to 2.5× scaling.
+/// Default thumbnail pixels: list rows draw them at about 56×40 points.
 const WIDTH: u32 = 110;
 const HEIGHT: u32 = 80;
 const WORKERS: usize = 2;
@@ -51,10 +51,20 @@ pub struct Previews {
     results: Receiver<Made>,
     results_sender: Sender<Made>,
     cancel: CancelToken,
+    /// Largest thumbnail size in pixels; the aspect ratio is kept.
+    size: (u32, u32),
 }
 
 impl Default for Previews {
     fn default() -> Self {
+        Self::with_size(WIDTH, HEIGHT)
+    }
+}
+
+impl Previews {
+    /// Previews whose thumbnails fit `width`×`height` pixels, for larger
+    /// displays such as an editor's source card.
+    pub fn with_size(width: u32, height: u32) -> Self {
         let (results_sender, results) = mpsc::channel();
         Self {
             entries: HashMap::new(),
@@ -62,11 +72,10 @@ impl Default for Previews {
             results,
             results_sender,
             cancel: CancelToken::default(),
+            size: (width, height),
         }
     }
-}
 
-impl Previews {
     /// The preview for `path`, asking the workers for it the first time.
     pub fn get(&mut self, ctx: &egui::Context, path: &Path) -> &Preview {
         if !self.entries.contains_key(path) {
@@ -134,6 +143,7 @@ impl Previews {
                 let results = self.results_sender.clone();
                 let cancel = self.cancel.clone();
                 let ctx = ctx.clone();
+                let (width, height) = self.size;
                 let _ = thread::Builder::new()
                     .name(format!("preview-{index}"))
                     .spawn(move || {
@@ -143,7 +153,7 @@ impl Previews {
                             if cancel.is_cancelled() {
                                 break;
                             }
-                            let made = make(&path, &cancel);
+                            let made = make(&path, width, height, &cancel);
                             if results.send((path, made)).is_err() {
                                 break;
                             }
@@ -163,8 +173,13 @@ impl Drop for Previews {
     }
 }
 
-fn make(path: &Path, cancel: &CancelToken) -> Option<(MediaSummary, Option<ColorImage>)> {
-    let preview = file_conversion::preview(path, WIDTH, HEIGHT, cancel).ok()?;
+fn make(
+    path: &Path,
+    width: u32,
+    height: u32,
+    cancel: &CancelToken,
+) -> Option<(MediaSummary, Option<ColorImage>)> {
+    let preview = file_conversion::preview(path, width, height, cancel).ok()?;
     let image = preview.thumbnail.and_then(|jpeg| decode(&jpeg));
     Some((preview.summary, image))
 }
@@ -175,6 +190,54 @@ fn decode(jpeg: &[u8]) -> Option<ColorImage> {
         .into_rgba8();
     let size = [image.width() as usize, image.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, image.as_raw()))
+}
+
+/// Paint a preview's thumbnail centre-cropped to `rect`, or `icon` on a
+/// tile tinted with `hue` while it loads or when there is none.
+pub fn paint(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    preview: &Preview,
+    icon: crate::theme::Icon,
+    hue: egui::Color32,
+    rounding: f32,
+) {
+    use crate::theme;
+    if let Some(texture) = preview.thumbnail() {
+        let [width, height] = texture.size().map(|side| side.max(1) as f32);
+        let ratio = rect.aspect_ratio() / (width / height);
+        // Crop the sides of a wide picture, or the top and bottom of a tall one.
+        let uv = if ratio <= 1.0 {
+            egui::Rect::from_min_max(
+                egui::pos2((1.0 - ratio) / 2.0, 0.0),
+                egui::pos2((1.0 + ratio) / 2.0, 1.0),
+            )
+        } else {
+            let visible = 1.0 / ratio;
+            egui::Rect::from_min_max(
+                egui::pos2(0.0, (1.0 - visible) / 2.0),
+                egui::pos2(1.0, (1.0 + visible) / 2.0),
+            )
+        };
+        egui::Image::from_texture(texture)
+            .uv(uv)
+            .rounding(rounding)
+            .paint_at(ui, rect);
+        ui.painter().rect_stroke(
+            rect,
+            rounding,
+            egui::Stroke::new(1.0_f32, theme::line().gamma_multiply(0.8)),
+        );
+    } else {
+        ui.painter().rect_filled(rect, rounding, theme::wash(hue));
+        let glyph = (rect.height() * 0.32).clamp(12.0, 28.0);
+        theme::paint_icon(
+            ui.painter(),
+            egui::Rect::from_center_size(rect.center(), egui::vec2(glyph, glyph)),
+            icon,
+            hue,
+        );
+    }
 }
 
 /// `0:42`, `3:07`, `1:02:03`.

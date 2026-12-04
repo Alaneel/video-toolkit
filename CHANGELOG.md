@@ -4,6 +4,14 @@ All notable changes to Video Toolkit are documented here. The project follows [S
 
 ## [Unreleased]
 
+### Desktop redesign
+
+- Rebuild the desktop shell: an inset content panel on the window background, a right-hand inspector with a pinned action footer, and the engine status moved from a bottom bar into the sidebar.
+- Convert is one workspace: a start page with recipes, then a file list that doubles as the queue (thumbnails, planned format, live progress, verified size change), with format tiles that disable targets no input can reach and a result card when the run ends.
+- Merge "File tools" and "Editors" into a single Tools library. Clip, GIF, GIF transparency, split and merge now share one editor frame: a large source card with a preview (split shows its five slices), settings in the inspector, and a pinned action that says why it is disabled or how the last run went. Dropping a file on an editor sets its source.
+- The PDF, subtitle, document and download studios use the same inspector layout, with the queue as an Activity list beside the options.
+- Shortcuts: ⌘1–⌘6 for Convert, Tools, Video Agent, Batches, Profiles and Plugins; `/` opens the command palette.
+
 ### Reliability hardening
 
 - Patch dependency advisories: `pypdf` 6.21.4 and `soupsieve` 4.0.0 in the workflow runtime; `bytes` 1.12.2, `rand` 0.8.8, and `reqwest` 0.12 for the Video Agent client (`rustls` 0.23.46, `rustls-webpki` 0.103.17). `webpki-roots` is now CDLA-Permissive-2.0.
