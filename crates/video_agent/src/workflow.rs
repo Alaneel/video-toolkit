@@ -3,7 +3,7 @@ use crate::execution::Clock;
 use crate::store::{event, invalid, now};
 use crate::transcript::{self, SpeechEngine, Transcript, TranscriptRecord, TranscriptStatus};
 use crate::vision::VisionProvider;
-use crate::{batch, media, render, store};
+use crate::{batch, media, render, store, text_cut};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1412,6 +1412,69 @@ impl Workspace {
         Ok(task)
     }
 
+    /// Cut the saved draft by transcript words: set a clip's in/out points to a
+    /// word selection or delete words from it, on the source's frame grid. The
+    /// result is saved like any human edit: `revision` must be the current one,
+    /// the revision advances and any approval is revoked.
+    pub fn cut_by_text(
+        &self,
+        revision: u64,
+        clip_id: &str,
+        edit: TextEdit,
+        cancel: &CancelToken,
+    ) -> Result<(Task, text_cut::TextCut)> {
+        let (plan, cut) = {
+            let _lock = store::lock(&self.dir)?;
+            let task = self.usable_with(cancel)?;
+            let mut plan = task
+                .plan
+                .clone()
+                .ok_or_else(|| invalid("No draft to edit"))?;
+            if plan.revision != revision {
+                return Err(invalid(
+                    "This draft is stale. Reload before saving changes.",
+                ));
+            }
+            let source_id = plan
+                .clips
+                .iter()
+                .find(|c| c.id == clip_id)
+                .map(|c| c.source_id.clone())
+                .ok_or_else(|| invalid("Unknown clip"))?;
+            let transcript = transcripts_of(&task)?
+                .into_iter()
+                .find(|t| t.source_id == source_id)
+                .ok_or_else(|| invalid("This clip's source has no transcript"))?;
+            let asset = task
+                .assets
+                .iter()
+                .find(|a| a.id == source_id)
+                .ok_or_else(|| invalid("Clip references unknown source"))?;
+            let grid = text_cut::FrameGrid::probe(
+                asset,
+                cancel,
+                Duration::from_secs(task.limits.process_timeout_secs),
+            )?;
+            let cut = match edit {
+                TextEdit::Keep { first, last } => text_cut::keep_words(
+                    &mut plan,
+                    clip_id,
+                    &transcript,
+                    grid,
+                    first,
+                    last,
+                    &task.limits,
+                )?,
+                TextEdit::Delete { first, last } => {
+                    text_cut::delete_words(&mut plan, clip_id, &transcript, grid, first, last)?
+                }
+            };
+            (plan, cut)
+        };
+        let task = self.save_plan_with_cancel(plan, cancel)?;
+        Ok((task, cut))
+    }
+
     pub fn save_plan(&self, plan: EditPlan) -> Result<Task> {
         self.save_plan_with_cancel(plan, &CancelToken::default())
     }
@@ -2272,6 +2335,15 @@ fn validate_citations(task: &Task, plan: &EditPlan, model: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A transcript word selection, inclusive word indices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEdit {
+    /// Set the clip's in/out points around these words.
+    Keep { first: usize, last: usize },
+    /// Remove these words from the clip, trimming or splitting it.
+    Delete { first: usize, last: usize },
 }
 
 /// What a clip's citation says, for review. Read-only; never validates a plan.

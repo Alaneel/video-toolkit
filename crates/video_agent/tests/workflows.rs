@@ -1414,3 +1414,242 @@ fn real_whisper_transcribes_synthesized_speech_with_word_timestamps() {
     let again = workspace.transcribe(&engine, &cancel).unwrap();
     assert_eq!(again.transcription, task.transcription);
 }
+
+#[test]
+#[ignore = "requires real FFmpeg/ffprobe; simulated speech, no real model is invoked"]
+fn cut_by_text_snaps_to_the_source_frame_grid_and_needs_fresh_approval() {
+    use video_agent::text_cut::FrameGrid;
+    use video_agent::transcript::{simulated_transcript, SimulatedSpeech};
+    use video_agent::workflow::TextEdit;
+    let root = tempfile::tempdir().unwrap();
+    // 29.97 fps so frame boundaries are not whole milliseconds.
+    let path = root.path().join("ntsc.mp4");
+    assert!(Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-n", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=320x180:rate=30000/1001:duration=4")
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=4"
+        ])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let workspace = task(root.path(), &[path]);
+    let cancel = CancelToken::default();
+    let speech = SimulatedSpeech::new(vec![(
+        "source-1".into(),
+        // Six 600 ms words from 210 ms: "One" 210-810 ... "six." 3210-3810.
+        simulated_transcript("One two three. Four five six.", 210, 3810),
+    )]);
+    workspace.transcribe(&speech, &cancel).unwrap();
+    workspace.manual_draft().unwrap();
+    let approved = approve(&workspace);
+    let revision = approved.plan.as_ref().unwrap().revision;
+
+    // Select "two three." as the clip.
+    let (task, cut) = workspace
+        .cut_by_text(
+            revision,
+            "clip-1",
+            TextEdit::Keep { first: 1, last: 2 },
+            &cancel,
+        )
+        .unwrap();
+    let grid = FrameGrid::new(30000, 1001, false).unwrap();
+    // "two" starts at 810 (frame 24 starts at 800.8); "three." ends at 2010
+    // (frame 61 starts at 2035.4).
+    assert_eq!((cut.start_ms, cut.end_ms), (800, 2035));
+    assert!(grid.is_boundary(cut.start_ms) && grid.is_boundary(cut.end_ms));
+    assert!(task.approval.is_none(), "a text edit revokes approval");
+    let plan = task.plan.as_ref().unwrap();
+    assert_eq!(plan.revision, revision + 1);
+    assert!(plan.clips[0].human_modified);
+    assert!(task.history.iter().any(|e| e.kind == "human_edit"));
+    // The old revision cannot be edited again or approved.
+    assert!(workspace
+        .cut_by_text(
+            revision,
+            "clip-1",
+            TextEdit::Keep { first: 0, last: 1 },
+            &cancel
+        )
+        .is_err());
+    assert!(workspace
+        .approve(
+            &video_agent::workflow::plan_digest(&approved, approved.plan.as_ref().unwrap())
+                .unwrap()
+        )
+        .is_err());
+
+    // Widen to "two" through "five" (the 3 s cap rules out all six words),
+    // then delete "three." from the middle.
+    let (task, _) = workspace
+        .cut_by_text(
+            revision + 1,
+            "clip-1",
+            TextEdit::Keep { first: 1, last: 4 },
+            &cancel,
+        )
+        .unwrap();
+    let (task, cut) = workspace
+        .cut_by_text(
+            task.plan.as_ref().unwrap().revision,
+            "clip-1",
+            TextEdit::Delete { first: 2, last: 2 },
+            &cancel,
+        )
+        .unwrap();
+    let plan = task.plan.as_ref().unwrap();
+    assert_eq!(
+        plan.clips.len(),
+        2,
+        "deleting a middle word splits the clip"
+    );
+    assert_eq!(
+        cut.split_clip_id.as_deref(),
+        Some(plan.clips[1].id.as_str())
+    );
+    assert!(plan.clips[1].reason.starts_with("MANUAL"));
+    for clip in &plan.clips {
+        assert!(grid.is_boundary(clip.start_ms) && grid.is_boundary(clip.end_ms));
+    }
+    assert!(plan.clips[0].end_ms <= 1410 && plan.clips[1].start_ms >= 2010);
+
+    // The edited plan exports once it is approved again.
+    let total: u64 = plan.clips.iter().map(|c| c.end_ms - c.start_ms).sum();
+    approve(&workspace);
+    let completed = workspace.export(&cancel).unwrap();
+    let exported = completed.export.unwrap();
+    assert!(exported.verified);
+    video_agent::media::verify_output(
+        &exported.path,
+        total,
+        true,
+        &cancel,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+}
+
+/// Decoded-frame digests of `path`'s video, in order, from `seek_ms` on.
+fn frame_digests(path: &Path, seek_ms: Option<u64>, frames: u32) -> Vec<String> {
+    let mut command = Command::new("ffmpeg");
+    command.args(["-v", "error", "-nostdin"]);
+    if let Some(ms) = seek_ms {
+        command.arg("-ss").arg(format!("{:.3}", ms as f64 / 1000.0));
+    }
+    let output = command
+        .arg("-i")
+        .arg(path)
+        .args([
+            "-map",
+            "0:v",
+            "-frames:v",
+            &frames.to_string(),
+            "-f",
+            "framemd5",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.rsplit(',').next().unwrap().trim().to_string())
+        .collect()
+}
+
+#[test]
+#[ignore = "requires real FFmpeg/ffprobe; no real model is invoked"]
+fn frame_grid_boundaries_match_where_export_seeks_even_when_video_starts_late() {
+    use video_agent::text_cut::FrameGrid;
+    let root = tempfile::tempdir().unwrap();
+    let plain = root.path().join("plain.mp4");
+    assert!(Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-n", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=160x90:rate=30000/1001:duration=2")
+        .args(["-f", "lavfi", "-i", "sine=duration=2"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac"
+        ])
+        .arg(&plain)
+        .status()
+        .unwrap()
+        .success());
+    // Same frames, but the video starts 50 ms after the audio and the file.
+    let late = root.path().join("late.mp4");
+    assert!(Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-n", "-i"])
+        .arg(&plain)
+        .args(["-itsoffset", "0.05", "-i"])
+        .arg(&plain)
+        .args(["-map", "1:v", "-map", "0:a", "-c", "copy"])
+        .arg(&late)
+        .status()
+        .unwrap()
+        .success());
+    for (path, offset_us) in [(&plain, 0), (&late, 50_000)] {
+        let info =
+            video_agent::media::probe(path, &CancelToken::default(), Duration::from_secs(30))
+                .unwrap();
+        let asset = Asset {
+            id: "source-1".into(),
+            path: path.clone(),
+            sha256: "unused".into(),
+            size: 0,
+            modified_ns: 0,
+            duration_ms: info.duration_ms,
+            width: info.width,
+            height: info.height,
+            has_audio: info.has_audio,
+        };
+        let grid =
+            FrameGrid::probe(&asset, &CancelToken::default(), Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            (grid.num, grid.den, grid.offset_us, grid.variable),
+            (30000, 1001, offset_us, false)
+        );
+        let all = frame_digests(path, None, 12);
+        // Frame 0 is at ceil_ms(0) (0 ms, or 50 ms when late); start at frame 1.
+        let mut boundary = grid.ceil_ms(grid.ceil_ms(0) + 1);
+        for frame in 1..10 {
+            // A clip starting at a boundary begins with that frame; one
+            // millisecond later it begins with the next frame.
+            assert_eq!(
+                frame_digests(path, Some(boundary), 1)[0],
+                all[frame],
+                "{path:?} {boundary}"
+            );
+            assert_eq!(
+                frame_digests(path, Some(boundary + 1), 1)[0],
+                all[frame + 1],
+                "{path:?} {boundary}"
+            );
+            boundary = grid.ceil_ms(boundary + 1);
+        }
+    }
+}

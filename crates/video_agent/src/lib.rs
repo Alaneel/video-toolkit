@@ -8,6 +8,7 @@ pub mod render;
 pub mod review;
 pub mod smart_feedback;
 pub mod store;
+pub mod text_cut;
 pub mod transcript;
 pub mod vision;
 pub mod workflow;

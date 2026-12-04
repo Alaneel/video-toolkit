@@ -89,6 +89,24 @@ A refused proposal is recorded and not applied, like any other invalid proposal.
 
 An accepted citation is stored in the plan with the transcript's SHA-256, so the approved digest covers it, and plans without citations keep their earlier JSON and digests. Review shows the quoted words beside each clip with their times. A human trim may leave cited words outside a clip; review then says so, and the citation stays as provenance. People cannot rewrite a model's citation or attach one to a manual clip. If the transcript changes or is no longer valid, the plan no longer validates. `agent-task transcript` also prints `plan_citations` with each clip's quote. Transcripts are machine speech recognition, so a quote can be wrong even when its citation is valid.
 
+### Cut by text
+
+On the review page, **Cut by text** on a clip opens its source transcript around the clip. It shows each sentence in the clip plus one on each side; a sentence ends at terminal punctuation or where whisper.cpp started a new segment. Words inside the clip are shown normally and words outside it are dimmed. Click a word and shift-click another to select a span. Then:
+
+- **Set in/out to selection** moves the clip's in point to the start of the frame showing the first selected word, and its out point to the end of the frame showing the last one. A selection shorter than 0.1 s is extended to the next frame boundary past 0.1 s. One longer than the per-clip cap is refused.
+- **Delete selection** or **Delete sentence** removes those words from the clip. Words at the head or tail trim it. Words in the middle split it: the original clip keeps the part before them, with its reason, evidence and citation, and a new clip labelled `MANUAL` holds the part after. A piece shorter than 0.1 s is dropped, and an edit that would leave nothing is refused.
+
+Every cut lands on the source's frame grid. The grid comes from ffprobe's nominal frame rate (`r_frame_rate`) for the first video stream, starting at that stream's first frame. Times count from the start of the file, which is where export seeks from, so a video stream that starts after its audio shifts the whole grid. A boundary is the integer millisecond just at or below a frame's start: a clip that starts there includes that frame and excludes the one before it. At 29.97 fps, for example, the boundaries are 0, 33, 66 and 100 ms. On variable-frame-rate video the average rate differs from the nominal one, so the panel says that cuts follow the nominal grid and may be a frame off.
+
+Text edits change the draft, exactly like dragging in/out points. Saving it with **Save edits · revoke old confirmation** goes through the same revision check: it advances the plan revision, revokes any approval and records a `human_edit` event. The clip is then marked as a human edit. A model citation is kept as provenance; review warns when cited words now fall outside the clip. The same edits are scriptable against the saved plan:
+
+```bash
+./target/release/video-toolkit agent-task cut-text /path/to/task --revision 3 --clip clip-1 --keep-words 12-18
+./target/release/video-toolkit agent-task cut-text /path/to/task --revision 4 --clip clip-1 --delete-words 15-16
+```
+
+`--revision` must be the saved plan's current revision, so an edit based on a stale view is refused. Approve the new revision before exporting.
+
 ## Use the native workflow
 
 1. **Sources & intent:** choose one local video initially, or up to three with the default limit. Choose an independent task-parent directory outside the repository. Enter the desired visual content, approximate duration and budgets. Create a task to probe streams and fingerprint the original without modifying it.
@@ -152,7 +170,7 @@ cargo test --locked -p video_agent -- --ignored --test-threads=1 --nocapture
 python3 -m unittest discover -s evals/video-agent -p 'test_*.py' -v
 ```
 
-The ignored `real_whisper_transcribes_synthesized_speech_with_word_timestamps` test needs `whisper-cli`, an already downloaded model (`VIDEO_AGENT_TEST_SPEECH_MODEL`, default `base.en`) and macOS `say`. It never downloads a model. It also cancels a run while `whisper-cli` is working and checks that the process is gone and nothing was recorded. CI skips it because its runners have no whisper.cpp. It has passed locally on macOS Apple Silicon with Homebrew whisper.cpp 1.9.6 and `base.en`; that run checks transcription only, not planning or export with transcripts. Ordinary tests cover transcript storage, resume, cancellation, tamper handling and the whisper JSON parser with a labelled simulated engine, plus the transcript request payload, consent gating, every citation rejection, retry facts, citation provenance under human edits and quotes, with labelled simulated vision and speech.
+The ignored `real_whisper_transcribes_synthesized_speech_with_word_timestamps` test needs `whisper-cli`, an already downloaded model (`VIDEO_AGENT_TEST_SPEECH_MODEL`, default `base.en`) and macOS `say`. It never downloads a model. It also cancels a run while `whisper-cli` is working and checks that the process is gone and nothing was recorded. CI skips it because its runners have no whisper.cpp. It has passed locally on macOS Apple Silicon with Homebrew whisper.cpp 1.9.6 and `base.en`; that run checks transcription only, not planning or export with transcripts. Ordinary tests cover transcript storage, resume, cancellation, tamper handling and the whisper JSON parser with a labelled simulated engine, plus the transcript request payload, consent gating, every citation rejection, retry facts, citation provenance under human edits and quotes, with labelled simulated vision and speech. Frame-grid snapping, sentence splitting and text trims and splits have unit tests, and so do the review panel's actions, run headlessly. The ignored `frame_grid_boundaries_match_where_export_seeks_even_when_video_starts_late` test checks, on a 29.97 fps clip and on a copy whose video starts 50 ms late, that seeking to each boundary starts on that frame and seeking 1 ms later starts on the next. The ignored `cut_by_text_snaps_to_the_source_frame_grid_and_needs_fresh_approval` test cuts a real 29.97 fps clip by text with a simulated transcript. It checks that approval is revoked and a stale revision is refused, then approves again and verifies the export.
 
 Scripted providers are labeled simulations. The public-material harness, frozen tasks, interval baseline and human rubric are in [the evaluation guide](../evals/video-agent/README.md). Legal source and attribution are documented there and in [the materials notes](video-agent-materials.md).
 

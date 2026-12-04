@@ -294,6 +294,21 @@ enum AgentTaskCommands {
         #[clap(long)]
         plan: PathBuf,
     },
+    /// Cut the saved draft by transcript words on the source's frame grid; revokes approval
+    CutText {
+        workspace: PathBuf,
+        /// The saved plan revision this edit is based on
+        #[clap(long)]
+        revision: u64,
+        #[clap(long)]
+        clip: String,
+        /// Set the clip's in/out points around words FIRST-LAST (inclusive indices)
+        #[clap(long, value_name = "FIRST-LAST", conflicts_with = "delete_words")]
+        keep_words: Option<String>,
+        /// Remove words FIRST-LAST from the clip, trimming or splitting it
+        #[clap(long, value_name = "FIRST-LAST")]
+        delete_words: Option<String>,
+    },
     /// Confirm exactly the displayed plan digest, not a newer unseen version
     Approve {
         workspace: PathBuf,
@@ -1033,6 +1048,7 @@ impl AgentTaskCommands {
             Self::Analyze { .. } => "analyze",
             Self::ManualDraft { .. } => "manual-draft",
             Self::Edit { .. } => "edit",
+            Self::CutText { .. } => "cut-text",
             Self::Approve { .. } => "approve",
             Self::Export { .. } => "export",
             Self::Validate { .. } => "validate",
@@ -1197,7 +1213,7 @@ fn agent_discovery() -> serde_json::Value {
         "capability_schema": "video-agent-capabilities/v1",
         "commands": ["discover", "create", "show", "sample", "models", "download-model",
             "transcribe", "transcript", "analyze", "manual-draft",
-            "edit", "validate", "preview", "quality", "preview-latest", "trajectory",
+            "edit", "cut-text", "validate", "preview", "quality", "preview-latest", "trajectory",
             "iterate", "smart-iterate", "smart-status", "smart-adopt", "approve", "export"],
         "json_mode": "agent-task --json COMMAND",
         "structured_edit_plan": {
@@ -1248,7 +1264,7 @@ fn agent_discovery() -> serde_json::Value {
             "automatic_export": false, "explicit_adoption_command": "smart-adopt"},
         "cloud": {"commands": ["analyze", "smart-iterate"],
             "explicit_consent_required": true, "credentials_required": true,
-            "uploads": {"analyze": "bounded labeled source JPEG observations, intent and source metadata",
+            "uploads": {"analyze": "bounded labeled source JPEG observations, intent and source metadata, plus local transcript text under consent that names it",
                 "smart-iterate": "rendered-preview JPEGs, bounded source JPEG samples, intent, current plan and objective quality"},
             "source_video_uploaded": false, "audio_uploaded": false,
             "sparse_samples_only": true},
@@ -1388,6 +1404,42 @@ fn execute_agent_task(command: AgentTaskCommands) -> video_agent::Result<AgentTa
                 workspace,
                 false,
             )
+        }
+        AgentTaskCommands::CutText {
+            workspace,
+            revision,
+            clip,
+            keep_words,
+            delete_words,
+        } => {
+            use video_agent::workflow::TextEdit;
+            let range = |text: &str| -> Result<(usize, usize), video_agent::AgentError> {
+                text.split_once('-')
+                    .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
+                    .ok_or_else(|| {
+                        video_agent::AgentError::Invalid(
+                            "Word ranges are FIRST-LAST, for example 12-18".into(),
+                        )
+                    })
+            };
+            let edit = match (keep_words, delete_words) {
+                (Some(text), None) => {
+                    let (first, last) = range(&text)?;
+                    TextEdit::Keep { first, last }
+                }
+                (None, Some(text)) => {
+                    let (first, last) = range(&text)?;
+                    TextEdit::Delete { first, last }
+                }
+                _ => {
+                    return Err(video_agent::AgentError::Invalid(
+                        "Pass exactly one of --keep-words or --delete-words".into(),
+                    ))
+                }
+            };
+            let (task, _) =
+                Workspace::open(&workspace)?.cut_by_text(revision, &clip, edit, &cancel)?;
+            (task, workspace, false)
         }
         AgentTaskCommands::Approve {
             workspace,

@@ -219,6 +219,7 @@ Local footage → Timestamped frames → Draft clip plan → Human review → Ve
 
 - **Hear what is said, locally.** An optional whisper.cpp stage writes a word-timestamped transcript for each audio-bearing source. It runs on your machine, is checksum-bound to its model and source, and resumes or cancels like every other stage.
 - **Clips cite what is said.** With consent that names transcript text, each proposed clip cites the exact words it is about. Local checks require those words to exist and to fall inside the clip, and review shows the quote beside the clip.
+- **Cut by text.** Select words in a clip's transcript to set its in/out points, or delete a sentence to trim it. Cuts land on the source's frame grid, and an edited plan needs fresh approval before export.
 - **Observe what is there.** The storyboard records actual decoded timestamps and image identities. Only consented JPEG samples and bounded task metadata go to OpenAI; source video, audio and local paths stay local.
 - **Keep the model's authority small.** Planning can request an interval observation or propose clips; optional preview review can suggest an evidenced revision. Neither can approve a plan, export media, select filesystem paths or execute shell commands.
 - **Make the cut yours.** Play source intervals, trim, delete, reorder or add human-selected clips. Approval is tied to the saved plan's digest; an edit requires fresh approval.

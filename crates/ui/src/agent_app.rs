@@ -19,6 +19,7 @@ use video_agent::{
 };
 
 use crate::theme::{self, Icon, Tone};
+use video_agent::text_cut::{self, FrameGrid};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
@@ -95,6 +96,21 @@ pub struct VideoAgentApp {
     whisper_found: bool,
     transcripts: Vec<Transcript>,
     transcript_error: Option<String>,
+    /// Clip whose transcript is open for cutting by text.
+    text_cut_clip: Option<String>,
+    /// Selected words (inclusive) in that clip's source transcript.
+    word_selection: Option<(usize, usize)>,
+    /// Frame grids probed per source digest, so a source is probed once.
+    frame_grids: HashMap<String, Result<FrameGrid, String>>,
+    text_cut_message: Option<String>,
+}
+
+/// What the user did in a clip's transcript panel.
+enum TextAction {
+    Select { word: usize, extend: bool },
+    Keep { first: usize, last: usize },
+    Delete { first: usize, last: usize },
+    Clear,
 }
 
 impl VideoAgentApp {
@@ -136,6 +152,10 @@ impl VideoAgentApp {
             whisper_found: false,
             transcripts: Vec::new(),
             transcript_error: None,
+            text_cut_clip: None,
+            word_selection: None,
+            frame_grids: HashMap::new(),
+            text_cut_message: None,
         };
         app.refresh_provider();
         if let Some(path) = workspace {
@@ -1417,6 +1437,96 @@ impl VideoAgentApp {
         self.audit_trail(ui, &task);
     }
 
+    /// Probe a source's frame grid once per source digest (bounded ffprobe).
+    fn frame_grid(&mut self, asset: &video_agent::Asset, task: &Task) -> Result<FrameGrid, String> {
+        self.frame_grids
+            .entry(asset.sha256.clone())
+            .or_insert_with(|| {
+                FrameGrid::probe(
+                    asset,
+                    &CancelToken::default(),
+                    Duration::from_secs(task.limits.process_timeout_secs.min(15)),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .clone()
+    }
+
+    /// Apply a transcript-panel action to the draft. Returns true when the
+    /// draft changed; saving it later revokes any approval.
+    fn apply_text_action(
+        &mut self,
+        task: &Task,
+        plan: &mut EditPlan,
+        index: usize,
+        action: TextAction,
+    ) -> bool {
+        let Some(clip) = plan.clips.get(index).cloned() else {
+            return false;
+        };
+        let (first, last, keep) = match action {
+            TextAction::Select { word, extend } => {
+                self.word_selection = Some(match self.word_selection {
+                    Some((anchor, _)) if extend => (anchor.min(word), anchor.max(word)),
+                    _ => (word, word),
+                });
+                self.text_cut_message = None;
+                return false;
+            }
+            TextAction::Clear => {
+                self.word_selection = None;
+                self.text_cut_message = None;
+                return false;
+            }
+            TextAction::Keep { first, last } => (first, last, true),
+            TextAction::Delete { first, last } => (first, last, false),
+        };
+        let Some(transcript) = self
+            .transcripts
+            .iter()
+            .find(|t| t.source_id == clip.source_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(asset) = task.assets.iter().find(|a| a.id == clip.source_id) else {
+            return false;
+        };
+        let grid = match self.frame_grid(asset, task) {
+            Ok(grid) => grid,
+            Err(error) => {
+                self.text_cut_message = Some(format!("Cannot read the source frame rate: {error}"));
+                return false;
+            }
+        };
+        let result = if keep {
+            text_cut::keep_words(plan, &clip.id, &transcript, grid, first, last, &task.limits)
+        } else {
+            text_cut::delete_words(plan, &clip.id, &transcript, grid, first, last)
+        };
+        match result {
+            Ok(cut) => {
+                self.word_selection = None;
+                self.text_cut_message = Some(match cut.split_clip_id {
+                    Some(id) => format!(
+                        "Split: this clip now ends at {}; the rest is the new clip {id}. Save to keep it.",
+                        timecode(cut.end_ms)
+                    ),
+                    None => format!(
+                        "In/out set to {} → {} on the source frame grid. Save to keep it.",
+                        timecode(cut.start_ms),
+                        timecode(cut.end_ms)
+                    ),
+                });
+                true
+            }
+            Err(error) => {
+                self.text_cut_message = Some(error.to_string());
+                false
+            }
+        }
+    }
+
     fn edit_page(&mut self, ui: &mut egui::Ui) {
         let Some(task) = self.task.clone() else {
             return;
@@ -1460,10 +1570,30 @@ impl VideoAgentApp {
         let mut delete = None;
         let mut swap = None;
         let mut play = None;
+        let mut toggle_text: Option<String> = None;
+        let mut text_action: Option<(usize, TextAction)> = None;
         for index in 0..plan.clips.len() {
             let clip = &mut plan.clips[index];
             let source = task.assets.iter().find(|asset| asset.id == clip.source_id);
             let quote = video_agent::workflow::cited_quote(&task, &self.transcripts, clip);
+            let has_transcript = self
+                .transcripts
+                .iter()
+                .any(|t| t.source_id == clip.source_id);
+            let text_open =
+                has_transcript && self.text_cut_clip.as_deref() == Some(clip.id.as_str());
+            let text_panel = if text_open {
+                let grid = source.map(|asset| self.frame_grid(asset, &task));
+                self.transcripts
+                    .iter()
+                    .find(|t| t.source_id == clip.source_id)
+                    .cloned()
+                    .map(|t| (t, grid))
+            } else {
+                None
+            };
+            let selection = self.word_selection;
+            let text_message = self.text_cut_message.clone();
             ui.push_id(clip.id.clone(), |ui| {
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1607,6 +1737,28 @@ impl VideoAgentApp {
                                 timecode(clip.end_ms)
                             ));
                         });
+                        if has_transcript
+                            && ui
+                                .add_enabled(
+                                    self.can_run_task(),
+                                    egui::SelectableLabel::new(text_open, "Cut by text"),
+                                )
+                                .clicked()
+                        {
+                            toggle_text = Some(clip.id.clone());
+                        }
+                        if let Some((transcript, grid)) = &text_panel {
+                            if let Some(action) = text_cut_panel(
+                                ui,
+                                transcript,
+                                clip,
+                                grid.as_ref(),
+                                selection,
+                                text_message.as_deref(),
+                            ) {
+                                text_action = Some((index, action));
+                            }
+                        }
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(index > 0, egui::Button::new("Move earlier"))
@@ -1631,6 +1783,14 @@ impl VideoAgentApp {
                 });
             });
             ui.add_space(8.0);
+        }
+        if let Some(id) = toggle_text {
+            self.text_cut_clip = (self.text_cut_clip.as_deref() != Some(id.as_str())).then_some(id);
+            self.word_selection = None;
+            self.text_cut_message = None;
+        }
+        if let Some((index, action)) = text_action {
+            changed |= self.apply_text_action(&task, &mut plan, index, action);
         }
         if let Some(index) = delete {
             plan.clips.remove(index);
@@ -2497,6 +2657,109 @@ fn read_thumbnail(path: &Path) -> std::result::Result<image::DynamicImage, Strin
         .decode()
         .map_err(|error| format!("Preview unavailable: {error}"))
 }
+/// A clip's transcript as clickable words, sentence by sentence, around the
+/// clip. Click a word to select it, shift-click to extend the selection.
+fn text_cut_panel(
+    ui: &mut egui::Ui,
+    transcript: &Transcript,
+    clip: &Clip,
+    grid: Option<&Result<FrameGrid, String>>,
+    selection: Option<(usize, usize)>,
+    message: Option<&str>,
+) -> Option<TextAction> {
+    let mut action = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        match grid {
+            Some(Ok(grid)) => {
+                ui.label(
+                    RichText::new(format!(
+                        "Click a word, shift-click another to select a span. Cuts land on this source's {:.3} fps frame grid{}. Edits change the draft; saving revokes confirmation.",
+                        grid.fps(),
+                        if grid.variable { " (variable frame rate: nominal grid, may be off by a frame)" } else { "" }
+                    ))
+                    .small()
+                    .color(theme::muted()),
+                );
+            }
+            Some(Err(error)) => {
+                ui.colored_label(theme::danger(), format!("Cannot cut by text: {error}"));
+                return;
+            }
+            None => return,
+        }
+        // Sentences overlapping the clip, plus one on each side for context.
+        let sentences = text_cut::sentences(transcript);
+        let overlaps = |&(first, last): &(usize, usize)| {
+            transcript.words[first].start_ms < clip.end_ms && transcript.words[last].end_ms > clip.start_ms
+        };
+        let Some(from) = sentences.iter().position(overlaps) else {
+            ui.label(RichText::new("No transcribed speech inside this clip.").small().color(theme::muted()));
+            return;
+        };
+        let to = sentences.iter().rposition(overlaps).unwrap_or(from);
+        let shown = &sentences[from.saturating_sub(1)..(to + 2).min(sentences.len())];
+        let shift = ui.input(|input| input.modifiers.shift);
+        egui::ScrollArea::vertical().max_height(220.0).id_source("text-cut").show(ui, |ui| {
+            for &(first, last) in shown {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.label(RichText::new(timecode(transcript.words[first].start_ms)).small().monospace().color(theme::muted()));
+                    for index in first..=last {
+                        let word = &transcript.words[index];
+                        let inside = word.start_ms >= clip.start_ms && word.end_ms <= clip.end_ms;
+                        let selected = selection.is_some_and(|(a, b)| (a..=b).contains(&index));
+                        let text = if inside {
+                            RichText::new(&word.text)
+                        } else {
+                            RichText::new(&word.text).color(theme::muted())
+                        };
+                        if ui
+                            .selectable_label(selected, text)
+                            .on_hover_text(format!(
+                                "Word {index} · {} → {}",
+                                timecode(word.start_ms),
+                                timecode(word.end_ms)
+                            ))
+                            .clicked()
+                        {
+                            action = Some(TextAction::Select { word: index, extend: shift });
+                        }
+                    }
+                    let in_clip = overlaps(&(first, last));
+                    if ui
+                        .add_enabled(in_clip, egui::Button::new(RichText::new("Delete sentence").small()))
+                        .on_hover_text("Remove this sentence from the clip: trims a head or tail, splits the clip in the middle")
+                        .clicked()
+                    {
+                        action = Some(TextAction::Delete { first, last });
+                    }
+                });
+            }
+        });
+        if let Some((first, last)) = selection {
+            ui.label(format!(
+                "Selected words {first}–{last}: “{}”",
+                shorten(&transcript.quote(first, last + 1).unwrap_or_default(), 200)
+            ));
+            ui.horizontal(|ui| {
+                if ui.button("Set in/out to selection").clicked() {
+                    action = Some(TextAction::Keep { first, last });
+                }
+                if ui.button("Delete selection").clicked() {
+                    action = Some(TextAction::Delete { first, last });
+                }
+                if ui.button("Clear").clicked() {
+                    action = Some(TextAction::Clear);
+                }
+            });
+        }
+        if let Some(message) = message {
+            ui.label(RichText::new(message).small().color(theme::accent()));
+        }
+    });
+    action
+}
+
 /// At most `limit` characters, cut on a character boundary with an ellipsis.
 fn shorten(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {
@@ -2668,6 +2931,143 @@ mod tests {
         assert_eq!(seconds_to_ms(f64::NAN), None);
         assert_eq!(seconds_to_ms(f64::INFINITY), None);
         assert_eq!(seconds_to_ms(-0.1), None);
+    }
+
+    /// A task with one 10 s source and one clip over its speech, plus the
+    /// source's simulated transcript: "One two three. Four five six. Seven
+    /// eight nine." as nine 1 s words.
+    fn speech_fixture() -> (Task, Transcript) {
+        use video_agent::transcript::{simulated_transcript, SimulatedSpeech, SpeechEngine};
+        let mut task = task_snapshot();
+        task.assets.push(video_agent::Asset {
+            id: "source-1".into(),
+            path: "unit-test-not-read".into(),
+            sha256: "ab".repeat(32),
+            size: 1,
+            modified_ns: 0,
+            duration_ms: 10_000,
+            width: 16,
+            height: 16,
+            has_audio: true,
+        });
+        task.plan.as_mut().unwrap().clips.push(Clip {
+            id: "clip-1".into(),
+            source_id: "source-1".into(),
+            start_ms: 0,
+            end_ms: 9000,
+            reason: "MANUAL: unit test".into(),
+            uncertainty: "Unit test".into(),
+            evidence_ids: vec![],
+            human_modified: true,
+            citation: None,
+        });
+        let engine = SimulatedSpeech::new(vec![]);
+        let transcript = Transcript::from_raw(
+            &task.assets[0],
+            engine.identity(),
+            simulated_transcript("One two three. Four five six. Seven eight nine.", 0, 9000),
+        )
+        .unwrap();
+        (task, transcript)
+    }
+
+    #[test]
+    fn transcript_panel_renders_without_acting_on_its_own() {
+        let (task, transcript) = speech_fixture();
+        let clip = task.plan.as_ref().unwrap().clips[0].clone();
+        let grid = FrameGrid::new(25, 1, false).unwrap();
+        for (grid, selection) in [
+            (Ok(grid), None),
+            (Ok(grid), Some((3, 5))),
+            (Err("no video stream".to_string()), Some((3, 5))),
+        ] {
+            let ctx = egui::Context::default();
+            let mut action = Some(TextAction::Clear);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    action = text_cut_panel(
+                        ui,
+                        &transcript,
+                        &clip,
+                        Some(&grid),
+                        selection,
+                        Some("note"),
+                    );
+                });
+            });
+            assert!(action.is_none());
+        }
+    }
+
+    #[test]
+    fn transcript_actions_select_words_and_cut_only_the_draft() {
+        let (task, transcript) = speech_fixture();
+        let mut app = VideoAgentApp::new(None);
+        app.transcripts = vec![transcript];
+        // Never probe the unit-test path: seed this source's 25 fps grid.
+        app.frame_grids
+            .insert("ab".repeat(32), Ok(FrameGrid::new(25, 1, false).unwrap()));
+        let mut draft = task.plan.clone().unwrap();
+        assert!(!app.apply_text_action(
+            &task,
+            &mut draft,
+            0,
+            TextAction::Select {
+                word: 5,
+                extend: false
+            }
+        ));
+        assert!(!app.apply_text_action(
+            &task,
+            &mut draft,
+            0,
+            TextAction::Select {
+                word: 3,
+                extend: true
+            }
+        ));
+        assert_eq!(app.word_selection, Some((3, 5)));
+        // Delete the middle sentence: the draft splits, the saved plan does not.
+        assert!(app.apply_text_action(
+            &task,
+            &mut draft,
+            0,
+            TextAction::Delete { first: 3, last: 5 }
+        ));
+        assert_eq!(draft.clips.len(), 2);
+        assert_eq!((draft.clips[0].start_ms, draft.clips[0].end_ms), (0, 3000));
+        assert_eq!(
+            (draft.clips[1].start_ms, draft.clips[1].end_ms),
+            (6000, 9000)
+        );
+        assert_eq!(task.plan.as_ref().unwrap().clips.len(), 1);
+        assert!(app.word_selection.is_none());
+        assert!(app.text_cut_message.as_deref().unwrap().contains("Split"));
+        // Set in/out to "two three."
+        assert!(app.apply_text_action(
+            &task,
+            &mut draft,
+            0,
+            TextAction::Keep { first: 1, last: 2 }
+        ));
+        assert_eq!(
+            (draft.clips[0].start_ms, draft.clips[0].end_ms),
+            (1000, 3000)
+        );
+        // An invalid edit changes nothing and says why.
+        let before = draft.clone();
+        assert!(!app.apply_text_action(
+            &task,
+            &mut draft,
+            0,
+            TextAction::Delete { first: 6, last: 8 }
+        ));
+        assert_eq!(draft, before);
+        assert!(app
+            .text_cut_message
+            .as_deref()
+            .unwrap()
+            .contains("not inside"));
     }
 
     fn task_snapshot() -> Task {
