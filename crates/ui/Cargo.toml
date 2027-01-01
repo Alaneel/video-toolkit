@@ -22,6 +22,9 @@ image = { version = "0.24", default-features = false, features = ["jpeg", "png"]
 
 eframe = "0.24.0"
 egui = "0.24.0"
+# egui-winit opens external links through webbrowser 0.8. Restrict it to
+# HTTP(S) until egui can upgrade to webbrowser >=1.2.2 (CVE-2026-163734).
+webbrowser = { version = "0.8.15", features = ["hardened"] }
 rfd = "0.12.0"
 anyhow = "1.0.75"
 chrono = { version = "0.4.24", features = ["serde"] }
