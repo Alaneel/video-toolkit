@@ -3806,6 +3806,7 @@ dependencies = [
  "serde_json",
  "splitter",
  "video_agent",
+ "webbrowser",
  "winapi",
 ]
 

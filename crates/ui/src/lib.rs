@@ -76,6 +76,17 @@ pub fn run_video_agent(workspace: Option<std::path::PathBuf>) -> eframe::Result<
 #[cfg(test)]
 mod tests {
     #[test]
+    fn browser_link_handler_rejects_non_http_schemes() {
+        let options = webbrowser::BrowserOptions::new().with_dry_run(true).clone();
+        for url in ["about:blank --example-option", "file:///tmp/example"] {
+            let error =
+                webbrowser::open_browser_with_options(webbrowser::Browser::Default, url, &options)
+                    .expect_err("non-HTTP links must be rejected before launching a browser");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
     fn embedded_app_icons_decode_to_square_rgba() {
         for png in [super::TOOLKIT_ICON, super::AGENT_ICON] {
             let icon = super::icon(png).expect("embedded icon decodes");
